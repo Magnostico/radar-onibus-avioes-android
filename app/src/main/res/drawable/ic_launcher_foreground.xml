@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Radar concentric rings -->
+    <path
+        android:pathData="M54,54m-31,0a31,31 0,1 1,62 0a31,31 0,1 1,-62 0"
+        android:strokeWidth="1.8"
+        android:strokeColor="#38BDF8"
+        android:strokeAlpha="0.45" />
+    <path
+        android:pathData="M54,54m-19,0a19,19 0,1 1,38 0a19,19 0,1 1,-38 0"
+        android:strokeWidth="1.8"
+        android:strokeColor="#F59E0B"
+        android:strokeAlpha="0.55" />
+    <!-- Radar sweep beam -->
+    <path
+        android:fillColor="#38BDF8"
+        android:fillAlpha="0.22"
+        android:pathData="M54,54 L54,23 A31,31 0 0,1 81,38 Z" />
+    <!-- Crosshair -->
+    <path
+        android:pathData="M54,21 L54,87 M21,54 L87,54"
+        android:strokeWidth="1.1"
+        android:strokeColor="#64748B"
+        android:strokeAlpha="0.4" />
+    <!-- Airplane silhouette (upper right quadrant) -->
+    <path
+        android:fillColor="#E879F9"
+        android:pathData="M68,36 L72,32 L74,34 L71,39 L76,43 L74,45 L68,42 L64,46 L65,49 L63,50 L61,47 L58,45 L59,43 L62,44 L66,40 L63,34 L65,32 Z" />
+    <!-- Bus dot & trail (lower left quadrant) -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M39,65m-5.5,0a5.5,5.5 0,1 1,11 0a5.5,5.5 0,1 1,-11 0" />
+    <!-- Center home beacon -->
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M54,54m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+</vector>
