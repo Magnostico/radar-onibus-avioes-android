@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DirectionsBus
 import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -42,6 +43,7 @@ import com.magnostico.radarrio.ui.screens.BusesTabScreen
 import com.magnostico.radarrio.ui.screens.FlightsTabScreen
 import com.magnostico.radarrio.ui.screens.MapTabScreen
 import com.magnostico.radarrio.ui.screens.SettingsHistoryScreen
+import com.magnostico.radarrio.ui.screens.SkyTabScreen
 import com.magnostico.radarrio.ui.theme.RadarColors
 import com.magnostico.radarrio.ui.theme.RadarRioTheme
 
@@ -61,6 +63,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(this, "Permissão de notificação negada — alertas do Céu ficarão só na tela.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -71,10 +93,13 @@ class MainActivity : ComponentActivity() {
             window.isNavigationBarContrastEnforced = false
         }
 
+        val openSkyOnLaunch = intent?.getBooleanExtra(com.magnostico.radarrio.alerts.SkyAlertWorker.EXTRA_OPEN_SKY_TAB, false) == true
+
         setContent {
             RadarRioTheme {
                 val snapshot by viewModel.snapshot.collectAsState()
-                var currentTab by remember { mutableIntStateOf(0) }
+                val skySnapshot by viewModel.skySnapshot.collectAsState()
+                var currentTab by remember { mutableIntStateOf(if (openSkyOnLaunch) 3 else 0) }
                 var cameraCommand by remember { mutableStateOf<MapCameraCommand?>(null) }
 
                 LaunchedEffect(snapshot.config.manterTelaLigada) {
@@ -88,29 +113,38 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     containerColor = RadarColors.Bg,
                     topBar = {
-                        RadarTopBar(
-                            snapshot = snapshot,
-                            onSelectMode = { mode ->
-                                viewModel.updateConfig { it.copy(modoOled = mode) }
-                                when (mode) {
-                                    com.magnostico.radarrio.data.OledMode.SO_AVIOES -> {
-                                        cameraCommand = MapCameraCommand.FitAirAlertCircle(
-                                            snapshot.config.homeLat,
-                                            snapshot.config.homeLon,
-                                            snapshot.config.alertaAviaoM,
-                                        )
+                        if (currentTab == 3) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(RadarColors.Panel)
+                                    .statusBarsPadding(),
+                            )
+                        } else {
+                            RadarTopBar(
+                                snapshot = snapshot,
+                                onSelectMode = { mode ->
+                                    viewModel.updateConfig { it.copy(modoOled = mode) }
+                                    when (mode) {
+                                        com.magnostico.radarrio.data.OledMode.SO_AVIOES -> {
+                                            cameraCommand = MapCameraCommand.FitAirAlertCircle(
+                                                snapshot.config.homeLat,
+                                                snapshot.config.homeLon,
+                                                snapshot.config.alertaAviaoM,
+                                            )
+                                        }
+                                        com.magnostico.radarrio.data.OledMode.SO_ONIBUS -> {
+                                            cameraCommand = MapCameraCommand.CenterZoom(
+                                                snapshot.config.homeLat,
+                                                snapshot.config.homeLon,
+                                                16.0,
+                                            )
+                                        }
+                                        com.magnostico.radarrio.data.OledMode.MISTO -> Unit
                                     }
-                                    com.magnostico.radarrio.data.OledMode.SO_ONIBUS -> {
-                                        cameraCommand = MapCameraCommand.CenterZoom(
-                                            snapshot.config.homeLat,
-                                            snapshot.config.homeLon,
-                                            16.0,
-                                        )
-                                    }
-                                    com.magnostico.radarrio.data.OledMode.MISTO -> Unit
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
                     },
                     bottomBar = {
                         NavigationBar(
@@ -121,7 +155,7 @@ class MainActivity : ComponentActivity() {
                                 selected = currentTab == 0,
                                 onClick = { currentTab = 0 },
                                 icon = { Icon(Icons.Default.Map, null) },
-                                label = { Text("Mapa", fontSize = 11.sp) },
+                                label = { Text("Mapa", fontSize = 10.sp, maxLines = 1) },
                             )
                             NavigationBarItem(
                                 selected = currentTab == 1,
@@ -137,7 +171,14 @@ class MainActivity : ComponentActivity() {
                                         Icon(Icons.Default.DirectionsBus, null)
                                     }
                                 },
-                                label = { Text("Ônibus (${snapshot.buses.size})", fontSize = 11.sp, maxLines = 1) },
+                                label = {
+                                    Text(
+                                        "Ônibus (${snapshot.buses.size})",
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                             )
                             NavigationBarItem(
                                 selected = currentTab == 2,
@@ -153,13 +194,39 @@ class MainActivity : ComponentActivity() {
                                         Icon(Icons.Default.Flight, null)
                                     }
                                 },
-                                label = { Text("Aviões (${snapshot.flights.size})", fontSize = 11.sp, maxLines = 1) },
+                                label = {
+                                    Text(
+                                        "Aviões (${snapshot.flights.size})",
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                             )
                             NavigationBarItem(
                                 selected = currentTab == 3,
                                 onClick = { currentTab = 3 },
+                                icon = {
+                                    BadgedBox(
+                                        badge = {
+                                            if (skySnapshot.tonightEvents.any {
+                                                    (it.visibility?.score ?: 0.0) >= skySnapshot.skyConfig.alertMinScore.toDouble()
+                                                }
+                                            ) {
+                                                Badge(containerColor = RadarColors.Cyan)
+                                            }
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.NightsStay, null)
+                                    }
+                                },
+                                label = { Text("Céu", fontSize = 10.sp, maxLines = 1) },
+                            )
+                            NavigationBarItem(
+                                selected = currentTab == 4,
+                                onClick = { currentTab = 4 },
                                 icon = { Icon(Icons.Default.Tune, null) },
-                                label = { Text("Ajustes", fontSize = 11.sp) },
+                                label = { Text("Ajustes", fontSize = 10.sp, maxLines = 1) },
                             )
                         }
                     },
@@ -218,7 +285,38 @@ class MainActivity : ComponentActivity() {
                                             currentTab = 0
                                         },
                                     )
-                                    3 -> SettingsHistoryScreen(
+                                    3 -> SkyTabScreen(
+                                        snapshot = skySnapshot,
+                                        trackedSatellites = viewModel.getTrackedSatellites(),
+                                        onSelectInstrument = { inst ->
+                                            viewModel.updateSkyConfig { it.copy(instrument = inst) }
+                                        },
+                                        onToggleWatchEvent = { ev ->
+                                            if (!ev.isWatched) ensureNotificationPermissionIfNeeded()
+                                            viewModel.toggleWatchSkyEvent(ev.id)
+                                        },
+                                        onRequestGpsLocation = {
+                                            pendingCameraCallback = null
+                                            requestGpsHome()
+                                        },
+                                        onPickLocationOnMap = {
+                                            currentTab = 0
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "Toque em 📌 Mover e depois no local desejado no mapa.",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        },
+                                        onForceRefresh = { viewModel.forceRefreshSky() },
+                                        onUpdateSkyConfig = { transform ->
+                                            val preview = transform(skySnapshot.skyConfig)
+                                            if (preview.alertsEnabled && !skySnapshot.skyConfig.alertsEnabled) {
+                                                ensureNotificationPermissionIfNeeded()
+                                            }
+                                            viewModel.updateSkyConfig(transform)
+                                        },
+                                    )
+                                    4 -> SettingsHistoryScreen(
                                         snapshot = snapshot,
                                         onUpdateConfig = { viewModel.updateConfig(it) },
                                         onRequestGpsHome = {

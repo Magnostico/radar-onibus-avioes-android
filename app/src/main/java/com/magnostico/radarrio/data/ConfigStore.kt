@@ -282,4 +282,141 @@ class ConfigStore(context: Context) {
             flightCacheFile.writeText(root.toString(), Charsets.UTF_8)
         } catch (_: Exception) {}
     }
+
+    // ─── Sky (Astronomy) Config & Offline Caches ───────────────────────────
+
+    private val skyWeatherFile = File(prefsDir(context), "sky_weather_cache.json")
+    private val skyTleFile = File(prefsDir(context), "sky_tle_cache.json")
+    private val skyNeoFile = File(prefsDir(context), "sky_neo_cache.json")
+
+    private fun prefsDir(ctx: Context): File = ctx.filesDir
+
+    fun loadSkyConfig(): SkyConfig {
+        val watched = prefs.getStringSet("sky_watched_events", emptySet())?.toSet() ?: emptySet()
+        return SkyConfig(
+            instrument = SkyInstrument.fromCode(prefs.getString("sky_instrument", "NAKED_EYE") ?: "NAKED_EYE"),
+            alertsEnabled = prefs.getBoolean("sky_alerts_enabled", true),
+            alertLeadMinutes = prefs.getInt("sky_alert_lead_min", 15).coerceIn(5, 60),
+            alertMinScore = prefs.getInt("sky_alert_min_score", 7).coerceIn(4, 10),
+            silentNightAlerts = prefs.getBoolean("sky_silent_night", false),
+            maxAlertsPerNight = prefs.getInt("sky_max_alerts_night", 4).coerceIn(1, 8),
+            watchedEventIds = watched,
+        )
+    }
+
+    fun saveSkyConfig(cfg: SkyConfig) {
+        prefs.edit()
+            .putString("sky_instrument", cfg.instrument.code)
+            .putBoolean("sky_alerts_enabled", cfg.alertsEnabled)
+            .putInt("sky_alert_lead_min", cfg.alertLeadMinutes)
+            .putInt("sky_alert_min_score", cfg.alertMinScore)
+            .putBoolean("sky_silent_night", cfg.silentNightAlerts)
+            .putInt("sky_max_alerts_night", cfg.maxAlertsPerNight)
+            .putStringSet("sky_watched_events", cfg.watchedEventIds.toSet())
+            .apply()
+    }
+
+    fun saveSkyWeatherRaw(lat: Double, lon: Double, fetchedAtMs: Long, rawJson: String) {
+        try {
+            val wrapper = JSONObject().apply {
+                put("lat", lat)
+                put("lon", lon)
+                put("fetched_at_ms", fetchedAtMs)
+                put("payload", rawJson)
+            }
+            skyWeatherFile.writeText(wrapper.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    fun loadSkyWeatherRaw(): QuadWeatherCache? {
+        if (!skyWeatherFile.exists()) return null
+        return try {
+            val w = JSONObject(skyWeatherFile.readText(Charsets.UTF_8))
+            val payload = w.optString("payload", "")
+            if (payload.isBlank()) return null
+            QuadWeatherCache(
+                lat = w.optDouble("lat", 0.0),
+                lon = w.optDouble("lon", 0.0),
+                fetchedAtMs = w.optLong("fetched_at_ms", 0L),
+                rawJson = payload,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveSkyTleCache(fetchedAtMs: Long, stationsTle: String, visualTle: String, starlinkTle: String) {
+        try {
+            val obj = JSONObject().apply {
+                put("fetched_at_ms", fetchedAtMs)
+                put("stations", stationsTle)
+                put("visual", visualTle)
+                put("starlink", starlinkTle)
+            }
+            skyTleFile.writeText(obj.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    fun loadSkyTleCache(): PersistedTleCache? {
+        if (!skyTleFile.exists()) return null
+        return try {
+            val o = JSONObject(skyTleFile.readText(Charsets.UTF_8))
+            PersistedTleCache(
+                fetchedAtMs = o.optLong("fetched_at_ms", 0L),
+                stationsTle = o.optString("stations", ""),
+                visualTle = o.optString("visual", ""),
+                starlinkTle = o.optString("starlink", ""),
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveSkyNeoCache(fetchedAtMs: Long, startDate: String, rawJson: String) {
+        try {
+            val obj = JSONObject().apply {
+                put("fetched_at_ms", fetchedAtMs)
+                put("start_date", startDate)
+                put("payload", rawJson)
+            }
+            skyNeoFile.writeText(obj.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    fun loadSkyNeoCache(): PersistedNeoCache? {
+        if (!skyNeoFile.exists()) return null
+        return try {
+            val o = JSONObject(skyNeoFile.readText(Charsets.UTF_8))
+            val payload = o.optString("payload", "")
+            if (payload.isBlank()) return null
+            PersistedNeoCache(
+                fetchedAtMs = o.optLong("fetched_at_ms", 0L),
+                startDate = o.optString("start_date", ""),
+                rawJson = payload,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
+
+data class QuadWeatherCache(
+    val lat: Double,
+    val lon: Double,
+    val fetchedAtMs: Long,
+    val rawJson: String,
+)
+
+data class PersistedTleCache(
+    val fetchedAtMs: Long,
+    val stationsTle: String,
+    val visualTle: String,
+    val starlinkTle: String,
+)
+
+data class PersistedNeoCache(
+    val fetchedAtMs: Long,
+    val startDate: String,
+    val rawJson: String,
+)
+

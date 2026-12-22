@@ -1,46 +1,70 @@
-# 🚌✈️ Radar Rio Android — Extensão Mobile (Ônibus GTFS-RT + Aviões ADS-B 1 Hz)
+# 🚌✈️✨ Radar Rio Android — Ônibus GTFS-RT, Aviões ADS-B 1 Hz & Modo Céu (Astronomia)
 
 > **Extensão oficial para Android** do projeto **[Magnostico/radar-onibus-avioes-arduino](https://github.com/Magnostico/radar-onibus-avioes-arduino)**.  
-> Leva o motor completo de telemetria em tempo real (**1 Hz**) de ônibus do Rio de Janeiro (GTFS-RT) e aeronaves sobrevoando o estado (ADS-B até **180 km**) direto para o smartphone Android — **100% autônomo**, sem precisar de PC ou Arduino ligado.
+> Reúne em um único app nativo AMOLED escuro (Kotlin + Jetpack Compose + Material 3) o **Radar 1 Hz de Ônibus (RJ) e Aviões ADS-B (até 180 km)** e o novo **Modo Céu (Astronomia)** — **100% genérico para qualquer cidade/local** onde o usuário estiver.
 
 ---
 
 ## 🔗 Relação com o Projeto Principal
 
-Este aplicativo foi criado como uma **extensão mobile nativa** (Kotlin + Jetpack Compose + Material 3) do projeto principal **[radar-onibus-avioes-arduino](https://github.com/Magnostico/radar-onibus-avioes-arduino)**, mantendo paridade de algoritmos, telemetria e experiência visual:
+Este aplicativo foi criado como uma **extensão mobile nativa** do projeto principal **[radar-onibus-avioes-arduino](https://github.com/Magnostico/radar-onibus-avioes-arduino)**, mantendo paridade de algoritmos e telemetria no modo Radar e expandindo com observação astronômica completa:
 
-| Recurso | Projeto Principal (PC + Arduino Uno) | Esta Extensão Android (`Radar Rio`) |
+| Recurso | Projeto Principal (PC + Arduino Uno) | Esta Extensão Android (`Radar Rio` v2.0.0) |
 | :--- | :--- | :--- |
 | **Ônibus GTFS-RT (RJ)** | Python + `gtfs-realtime-bindings` + Flask | Decodificador Protobuf nativo em Kotlin ([`GtfsRtDecoder.kt`](app/src/main/java/com/magnostico/radarrio/engine/GtfsRtDecoder.kt)) |
 | **Map-Matching 2 Pistas (371)** | `CorridorMap` (`rotas_371.json`) | [`CorridorMap.kt`](app/src/main/java/com/magnostico/radarrio/engine/CorridorMap.kt) com `rotas_371.json` embutido em `assets/` |
-| **Alcance Aéreo ADS-B** | `adsb.lol` (100 NM) + `OpenSky` (±1.0° × ±1.2°), raio até **180 km** | [`FlightRadarEngine.kt`](app/src/main/java/com/magnostico/radarrio/engine/FlightRadarEngine.kt) com mesma fusão + enriquecimento `api.adsbdb.com` |
-| **Seletor Instantâneo de Modo** | `🚌 Só Ônibus` \| `✈️ Só Aviões` \| `🔀 Ambos` | Barra superior instantânea sincronizada com mapa, cards, anéis e HUD OLED |
-| **Alertas Físicos** | Display OLED SSD1306 + LED vermelho + Buzzer | HUD OLED dual-color virtual + Bipes/Sonar nativos + Vibração/Haptics ([`RadarAlertManager.kt`](app/src/main/java/com/magnostico/radarrio/alerts/RadarAlertManager.kt)) |
-| **Ponto de Referência** | Coordenada configurável no `config_radar.json` | GPS do celular em 1 toque (**📍 Meu GPS**), toque no mapa (**📌 Mover**) ou padrão Del Castilho |
+| **Alcance Aéreo ADS-B** | `adsb.lol` (100 NM) + `OpenSky` (±1.0° × ±1.2°), raio até **180 km** | [`FlightRadarEngine.kt`](app/src/main/java/com/magnostico/radarrio/engine/FlightRadarEngine.kt) + enriquecimento `api.adsbdb.com` |
+| **Modo Céu (Astronomia)** | — | Efemérides locais + SGP4 (ISS/Satélites) + Nuvens Open-Meteo + Meteoros + NeoWs + Bússola "Aponte o Celular" |
+| **Alertas** | Display OLED SSD1306 + LED + Buzzer | HUD OLED virtual + Bipes/Sonar/Vibração ([`RadarAlertManager.kt`](app/src/main/java/com/magnostico/radarrio/alerts/RadarAlertManager.kt)) + Alertas astronômicos via WorkManager |
+| **Ponto de Referência** | `config_radar.json` | GPS do celular em 1 toque (**📍 Meu GPS**) ou toque em qualquer local no mapa (**📌 Mover**) |
 
 ---
 
-## ✨ Funcionalidades (v1.2.0)
+## ✨ Novidades na v2.0.0 — Modo Céu (Astronomia)
 
-- **Ícone Vetorial de Ônibus + Movimentação Contínua a 60 FPS:**
-  - Marcadores vetoriais de ônibus com para-brisa, faróis, retrovisores, seta direcional animada e pulso visual de movimento/alerta — sem depender de fontes emoji nem mostrar apenas números.
-  - Interpolação cinemática contínua sincronizada com VSync (**60 FPS**) para ônibus e aeronaves, com rastros aéreos ligados diretamente à cauda do avião.
-- **Filtro Anti-Salto e Histerese de Perímetro (Ônibus e Aviões):**
-  - **Ônibus (GTFS-RT):** descarte de pacotes fora de ordem (`vTs`), bloqueio de picos impossíveis de GPS, histerese de encaixe na pista (90 m / 135 m), compensação amortecida sem efeito "elástico" ao parar em semáforos e histerese de +85 m na borda do perímetro de alerta.
-  - **Aviões (ADS-B):** atualização rápida a cada **3,5 s** no `adsb.lol`, prioridade de fonte (impede o OpenSky de sobrescrever posições mais recentes do `adsb.lol`), fallback `alt_geom`, previsão suave em curvas e histerese de +600 m / +350 m alt no perímetro.
-- **Seletor Instantâneo no Topo (`🚌 Só Ônibus` | `✈️ Só Aviões` | `🔀 Ambos`):** alterna em 1 toque os cards de telemetria, camadas do mapa, anéis de alerta, histórico e HUD OLED — com enquadramento automático de câmera.
-- **Radar Aéreo Ampliado (até 180 km):**
-  - Cobertura de todo o Rio de Janeiro (GIG, SDU, Costa Verde, Serra e Região dos Lagos) fundindo `adsb.lol` (`dist/100`) e `OpenSky Network`.
-  - Raio horizontal de alerta configurável de **1,5 km até 50,0 km** (padrão **10,0 km**) e altitude máxima de **1,0 km até 15,0 km** (padrão **12,0 km**).
-  - Bússola e ângulo de elevação no céu em tempo real (ex.: `👁 NE 24°`) para localizar o avião olhando pela janela.
-- **Motor 1 Hz de Alta Precisão para Ônibus / BRT:**
-  - *Polling* condicional via `ETag` e sincronização de relógio com o servidor da Prefeitura do Rio (`dados.mobilidade.rio`).
-  - *Map-matching* exato nas duas pistas da Av. Dom Hélder Câmara (`Vindo NS >CTR` e `Indo NS >NS`), ETA e contagem automática de passagens diárias.
-  - Suporte a qualquer linha de ônibus ou BRT do Rio.
-- **Mapa Interativo Nativo (osmdroid + Canvas 60fps):**
-  - 4 estilos de mapa: *Mapa Escuro (Radar)*, *Google Ruas*, *Google Satélite* e *OpenStreetMap*.
-  - Pistas desenhadas, marcos `-300m / -600m / -1000m`, sombra do GPS bruto, rastros de voo e bottom sheets detalhados ao tocar em qualquer ônibus ou avião.
-- **Interface AMOLED Escura:** otimizada para smartphones Android modernos (testada para Samsung Galaxy S25 FE, Android 8.0+ / API 26–35) com opção de manter tela ligada.
+O **Modo Céu** (nova aba **🌙 Céu**) funciona em **qualquer lugar do mundo** usando a localização do GPS do aparelho ou qualquer ponto escolhido no mapa + fuso horário local:
+
+- **Efemérides 100% Locais e Offline ([`SkyEphemeris.kt`](app/src/main/java/com/magnostico/radarrio/engine/sky/SkyEphemeris.kt)):**
+  - **Sol e Crepúsculos:** nascer/pôr do Sol, hora dourada, hora azul, crepúsculos civil (`-6°`), náutico (`-12°`) e astronômico (`-18°`).
+  - **Lua:** fase em português, iluminação `%`, idade lunar, distância em km (com detecção de **Superlua**), nascer/pôr, azimute/elevação topocêntrica e trajetória na noite.
+  - **Planetas (Mercúrio a Netuno):** elementos keplerianos JPL Standish (1800–2050), magnitude visual, elongação, nascer/pôr e melhor janela da noite (Mercúrio–Saturno marcados como *Olho nu*; Urano como *Binóculo*; Netuno como *Telescópio*).
+- **Nota de Visibilidade 0 a 10 ([`VisibilityScorer.kt`](app/src/main/java/com/magnostico/radarrio/engine/sky/VisibilityScorer.kt)):**
+  - Combina escuridão do céu, elevação (`<10°` baixo, `≥30°` ótimo), brilho vs. instrumento escolhido (**👁 Olho nu**, **🔭 Binóculo**, **🪐 Telescópio**), interferência da Lua e cobertura de nuvens hora a hora (**Open-Meteo**).
+  - **Honestidade total:** céu encoberto (`≥85%` nuvens ou chuva alta) **zera a nota** e **cancela alertas**, nunca prometendo visibilidade sob nuvens.
+- **ISS, Estações e Satélites Brilhantes ([`Sgp4Propagator.kt`](app/src/main/java/com/magnostico/radarrio/engine/sky/Sgp4Propagator.kt) + [`CelesTrakClient.kt`](app/src/main/java/com/magnostico/radarrio/engine/sky/CelesTrakClient.kt)):**
+  - Propagação **SGP4** nativa no aparelho usando TLEs públicos do **CelesTrak** (cache local diário para uso offline).
+  - Prevê passagens iluminadas pelo Sol nos próximos **7 dias** para **ISS**, **Tiangong (CSS Tianhe)**, **Hubble**, satélites brilhantes e **trens recentes de Starlink** — com horário de início/pico/fim, direções de entrada e saída, elevação máxima, magnitude e duração.
+- **Agenda de 7 Dias, Chuvas de Meteoros & Asteroides:**
+  - **Chuvas de Meteoros ([`MeteorShowerCatalog.kt`](app/src/main/java/com/magnostico/radarrio/engine/sky/MeteorShowerCatalog.kt)):** Quadrântidas, Líridas, Eta Aquáridas, Delta Aquáridas do Sul, Perseidas, Dracônidas, Orionídeas, Táuridas, Leônidas, Gemínidas e Úrsidas com cálculo dinâmico do radiante local, taxa efetiva/h e interferência lunar.
+  - **Asteroides Próximos da Terra ([`NasaNeoClient.kt`](app/src/main/java/com/magnostico/radarrio/engine/sky/NasaNeoClient.kt)):** aproximações dos próximos 7 dias via API pública **NASA NeoWs** (`DEMO_KEY`, cache local de 12h) com classificação honesta (*Só informação* / *Telescópio* / *Binóculo*).
+  - **Cometas:** estrutura pronta em `SkyComet` sem inventar dados quando não há cometa brilhante ativo confirmado.
+- **Modo "Aponte o Celular" ([`SkyPointScreen.kt`](app/src/main/java/com/magnostico/radarrio/ui/screens/SkyPointScreen.kt) + [`StarCatalog.kt`](app/src/main/java/com/magnostico/radarrio/engine/sky/StarCatalog.kt)):**
+  - Bússola + inclinômetro via `TYPE_ROTATION_VECTOR` (com fallback acelerômetro + magnetômetro) e correção automática de **declinação magnética** (`GeomagneticField`), além de modo manual por arraste.
+  - Catálogo embutido das estrelas mais brilhantes e constelações clássicas (Cruzeiro do Sul, Órion, Escorpião, Centauro, Cão Maior, Touro, Gêmeos, Leão, Ursa Maior, Cassiopeia), mostrando o que está na mira e **seta de orientação** até qualquer alvo escolhido.
+- **Detalhe do Objeto & Alertas Inteligentes ([`SkyAlertWorker.kt`](app/src/main/java/com/magnostico/radarrio/alerts/SkyAlertWorker.kt) + [`SkyAlertScheduler.kt`](app/src/main/java/com/magnostico/radarrio/alerts/SkyAlertScheduler.kt)):**
+  - Gráfico nativo de **Elevação × Hora**, botão **"+ Me avise"**, e agendamento via **WorkManager** com antecedência configurável (padrão 15 min), limite anti-spam por noite, modo silencioso noturno e **reavaliação de nuvens antes de notificar**.
+
+---
+
+## 🚌✈️ Funcionalidades do Modo Radar (Ônibus & Aviões)
+
+- **Ícone Vetorial de Ônibus + Movimentação 60 FPS (VSync):** marcadores vetoriais com seta direcional animada, filtro anti-salto, histerese de corredor/perímetro e rastros aéreos ligados à cauda.
+- **Seletor Instantâneo no Topo (`🚌 Só Ônibus` | `✈️ Só Aviões` | `🔀 Ambos`)** com enquadramento automático de câmera.
+- **Radar Aéreo Ampliado (até 180 km):** fusão `adsb.lol` + `OpenSky Network` + `adsbdb.com`, raio de alerta `1,5–50 km`, altitude `1–15 km` e bússola + elevação em tempo real.
+- **Mapa Nativo (osmdroid):** modo escuro **Dark Radar** (Google Ruas + filtro nativo de GPU sem API key), Google Ruas, Google Satélite e OpenStreetMap.
+
+---
+
+## 🌐 Fontes de Dados Públicas (Todas Gratuitas e Sem Chaves Privadas)
+
+| Domínio | Fonte Pública | Uso / Cache |
+| :--- | :--- | :--- |
+| **Sol, Lua, Planetas, Estrelas, Meteoros** | Cálculo local no aparelho (`SkyEphemeris`, `StarCatalog`, `MeteorShowerCatalog`) | 100% offline |
+| **Nuvens e Tempo** | [Open-Meteo](https://open-meteo.com/) (sem chave) | Horário 7 dias (baixas/médias/altas, chuva, vento, umidade) + cache local |
+| **ISS e Satélites** | [CelesTrak GP TLE](https://celestrak.org/) (sem chave) + SGP4 local | Atualização diária + cache offline |
+| **Asteroides Próximos** | [NASA NeoWs](https://api.nasa.gov/) (chave pública `DEMO_KEY` documentada) | Cache local de 12h |
+| **Ônibus / BRT (RJ)** | `dados.mobilidade.rio` (GTFS-RT público) | Polling 1 Hz com `ETag` |
+| **Aviões (ADS-B)** | `api.adsb.lol`, `opensky-network.org`, `api.adsbdb.com` | Cache local de aeronaves/rotas |
 
 ---
 
@@ -49,42 +73,57 @@ Este aplicativo foi criado como uma **extensão mobile nativa** (Kotlin + Jetpac
 ```text
 app/src/main/
 ├── assets/
-│   └── rotas_371.json              # Geometria das 2 pistas da Av. Dom Hélder Câmara
+│   └── rotas_371.json                    # Geometria das 2 pistas da Av. Dom Hélder Câmara
 ├── java/com/magnostico/radarrio/
-│   ├── MainActivity.kt             # Navegação, barra de modo instantâneo e GPS do aparelho
-│   ├── RadarViewModel.kt           # Ciclo de vida do motor 1 Hz via StateFlow
+│   ├── MainActivity.kt                   # Navegação (Mapa, Ônibus, Aviões, Céu, Ajustes), GPS e permissões
+│   ├── RadarViewModel.kt                 # Ciclo de vida do Radar 1 Hz + Modo Céu via StateFlow
 │   ├── data/
-│   │   ├── Models.kt               # Modelos de ônibus, voos, OLED e configuração
-│   │   └── ConfigStore.kt          # Persistência local (SharedPreferences + histórico/cache JSON)
+│   │   ├── Models.kt                     # Modelos de ônibus, voos, OLED e configuração
+│   │   ├── SkyModels.kt                  # Modelos do Modo Céu (nuvens, planetas, satélites, meteoros, NEOs)
+│   │   └── ConfigStore.kt                # Persistência local (SharedPreferences + caches JSON offline)
 │   ├── engine/
-│   │   ├── GtfsRtDecoder.kt        # Decodificador Protobuf GTFS-RT v2.0 sem dependências externas
-│   │   ├── CorridorMap.kt          # Map-matching 2 pistas e projeção longitudinal
-│   │   ├── BusRadarEngine.kt       # Motor 1 Hz de ônibus + contagem de passagens
-│   │   ├── FlightRadarEngine.kt    # Motor 1 Hz ADS-B 3D (até 180 km) + cache adsbdb
-│   │   ├── RadarCoordinator.kt     # Orquestração paralela + arbitragem do HUD OLED
-│   │   └── GeoMath.kt              # Haversine, azimute, bússola e projeção
+│   │   ├── GtfsRtDecoder.kt              # Decodificador Protobuf GTFS-RT v2.0
+│   │   ├── CorridorMap.kt                # Map-matching 2 pistas e projeção longitudinal
+│   │   ├── BusRadarEngine.kt             # Motor 1 Hz de ônibus
+│   │   ├── FlightRadarEngine.kt          # Motor 1 Hz ADS-B 3D (até 180 km)
+│   │   ├── RadarCoordinator.kt           # Orquestração paralela + arbitragem OLED
+│   │   ├── GeoMath.kt                    # Haversine, azimute, bússola e projeção (reaproveitado no Céu)
+│   │   └── sky/
+│   │       ├── SkyEphemeris.kt           # Efemérides locais (Sol, crepúsculos, Lua ELP-2000, Planetas JPL)
+│   │       ├── VisibilityScorer.kt       # Nota de visibilidade 0–10 com veto de nuvens e frases em PT-BR
+│   │       ├── OpenMeteoClient.kt        # Previsão horária de nuvens/tempo sem chave
+│   │       ├── Sgp4Propagator.kt         # Propagador orbital SGP4 + previsor de passagens visíveis 7d
+│   │       ├── CelesTrakClient.kt        # Coleta TLE (ISS, Tiangong, Hubble, visual, trens Starlink)
+│   │       ├── MeteorShowerCatalog.kt    # Catálogo anual de chuvas de meteoros + radiante local
+│   │       ├── NasaNeoClient.kt          # Aproximações de asteroides (NASA NeoWs) + classificação honesta
+│   │       ├── StarCatalog.kt            # Catálogo de estrelas brilhantes + constelações + matemática de guia
+│   │       └── SkyCoordinator.kt         # Orquestração assíncrona do Modo Céu e agenda 7 dias
 │   ├── alerts/
-│   │   └── RadarAlertManager.kt    # Alertas sonoros (bipe / urgente / sonar) e vibração
+│   │   ├── RadarAlertManager.kt          # Bipes, sonar, vibração e som suave do Modo Céu
+│   │   ├── SkyAlertScheduler.kt          # Agendamento WorkManager com filtro anti-spam
+│   │   └── SkyAlertWorker.kt             # Reavaliação de nuvens pré-evento + notificações Android 13+
 │   └── ui/
-│       ├── theme/Theme.kt          # Paleta escura AMOLED
+│       ├── theme/Theme.kt                # Paleta escura AMOLED
 │       ├── components/
-│       │   ├── RadarMapView.kt     # Mapa nativo + Canvas overlay de pistas, anéis e ícones
-│       │   └── OledHudCard.kt      # Espelho virtual do display OLED dual-color
-│       └── screens/                # Abas Mapa, Ônibus, Aviões e Ajustes/Histórico
+│       │   ├── RadarMapView.kt           # Mapa osmdroid + filtro GPU Dark Radar + Canvas 60fps
+│       │   ├── OledHudCard.kt            # Espelho virtual do display OLED
+│       │   └── SkyCharts.kt              # Gráfico Elevação × Hora, selos de nota/instrumento e detalhe
+│       └── screens/
+│           ├── MapTabScreen.kt           # Aba Mapa
+│           ├── BusesTabScreen.kt         # Aba Ônibus
+│           ├── FlightsTabScreen.kt       # Aba Aviões
+│           ├── SkyTabScreen.kt           # Aba Céu ("Hoje à noite" + filtro instrumento + alertas)
+│           ├── SkyAgendaView.kt          # Sub-aba "Agenda 7 dias" (meteoros, asteroides, cometas)
+│           ├── SkyPointScreen.kt         # Sub-aba "Aponte o celular" (bússola + inclinômetro + estrelas)
+│           └── SettingsHistoryScreen.kt  # Aba Ajustes & Histórico
 ```
 
 ---
 
-## 🚀 Como Compilar
+## 🚀 Como Compilar e Testar
 
-### Requisitos
-- **JDK 17+** (compatível com JDK 21)
-- **Android SDK** (`compileSdk 35`, `minSdk 26`)
-- **Gradle 8.8+** ou **Android Studio**
-
-### Build e Testes
 ```bash
-# Rodar testes unitários (GeoMath, CorridorMap e GtfsRtDecoder)
+# Rodar todos os testes unitários (Radar + Modo Céu Etapas 1 a 4)
 gradle testDebugUnitTest
 
 # Compilar APK de release
@@ -93,20 +132,17 @@ gradle assembleRelease
 
 O APK gerado ficará em `app/build/outputs/apk/release/app-release.apk`.
 
-### Assinatura de Release (Opcional)
-Para assinar o APK com sua própria chave (nunca versionada no Git), crie um arquivo local `keystore.properties` na raiz (ignorado pelo `.gitignore`) ou defina as variáveis de ambiente `RADAR_KEYSTORE_FILE`, `RADAR_KEYSTORE_PASS`, `RADAR_KEY_ALIAS` e `RADAR_KEY_PASS`:
-
-```properties
-storeFile=keystore/sua-chave.jks
-storePassword=SUA_SENHA
-keyAlias=radarrio
-keyPassword=SUA_SENHA
-```
+### Testes Unitários Inclusos
+- `RadarCoreTest`: `GeoMath`, `CorridorMap` (`rotas_371.json`), `GtfsRtDecoder` e defaults do radar aéreo.
+- `SkyStage1Test`: `VisibilityScorer` (veto por nuvens, elevação, limite por instrumento, Lua), fase da Lua em datas conhecidas (eclipse/Lua Nova, Lua Cheia, Quarto Crescente), Sol/planetas em cidades distintas e parser Open-Meteo.
+- `SkyStage2Test`: `Sgp4Propagator` com TLE real da ISS, previsão de passagens visíveis em 7 dias, curadoria CelesTrak/Starlink e anti-spam/veto do `SkyAlertScheduler`.
+- `SkyStage3Test`: `MeteorShowerCatalog` (Gemínidas, Eta Aquáridas no Hemisfério Sul) e parser + classificação honesta da NASA NeoWs.
+- `SkyStage4Test`: `StarCatalog` (visibilidade hemisférica de Acrux/Cruzeiro do Sul vs Polaris) e matemática de orientação com wrap 355°↔10°.
 
 ---
 
 ## 🔒 Privacidade
 
-- Nenhuma coordenada pessoal é gravada no repositório (o ponto padrão é aproximado em **Del Castilho, RJ**: `-22.881, -43.272`).
-- Sua localização GPS (quando você toca em **📍 Meu GPS**) e seu histórico ficam salvos **apenas localmente** no aparelho.
-- Todas as APIs consultadas são públicas e gratuitas (`dados.mobilidade.rio`, `api.adsb.lol`, `opensky-network.org` e `api.adsbdb.com`), sem chaves privadas nem telemetria externa.
+- Nenhuma coordenada pessoal fixa no código; no **Modo Céu**, todos os cálculos usam exclusivamente o ponto do GPS (**📍 Meu GPS**) ou o local escolhido no mapa (**📌 Mover**), salvo apenas localmente no aparelho.
+- Coordenadas enviadas ao Open-Meteo são arredondadas para 2 casas decimais (~1 km).
+- Nenhuma chave privada de API ou keystore é versionada no Git (apenas APIs públicas sem chave ou chave pública de demonstração documentada da NASA).

@@ -3,3 +3,4 @@
 -keepattributes Signature,InnerClasses,EnclosingMethod
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-keep class com.magnostico.radarrio.alerts.SkyAlertWorker { *; }

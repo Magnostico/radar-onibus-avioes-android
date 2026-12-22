@@ -80,6 +80,14 @@ class RadarAlertManager(context: Context) {
         } catch (_: Exception) {}
     }
 
+    fun onSkyAlert(silentNight: Boolean, vibrateEnabled: Boolean) {
+        if (silentNight) return
+        playTone(ToneGenerator.TONE_PROP_ACK, 180)
+        if (vibrateEnabled) {
+            vibratePattern(longArrayOf(0, 90, 90, 140))
+        }
+    }
+
     fun release() {
         try {
             toneGenerator?.release()
