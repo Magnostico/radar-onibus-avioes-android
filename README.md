@@ -20,8 +20,14 @@ Este aplicativo foi criado como uma **extensão mobile nativa** (Kotlin + Jetpac
 
 ---
 
-## ✨ Funcionalidades (v1.1.0)
+## ✨ Funcionalidades (v1.2.0)
 
+- **Ícone Vetorial de Ônibus + Movimentação Contínua a 60 FPS:**
+  - Marcadores vetoriais de ônibus com para-brisa, faróis, retrovisores, seta direcional animada e pulso visual de movimento/alerta — sem depender de fontes emoji nem mostrar apenas números.
+  - Interpolação cinemática contínua sincronizada com VSync (**60 FPS**) para ônibus e aeronaves, com rastros aéreos ligados diretamente à cauda do avião.
+- **Filtro Anti-Salto e Histerese de Perímetro (Ônibus e Aviões):**
+  - **Ônibus (GTFS-RT):** descarte de pacotes fora de ordem (`vTs`), bloqueio de picos impossíveis de GPS, histerese de encaixe na pista (90 m / 135 m), compensação amortecida sem efeito "elástico" ao parar em semáforos e histerese de +85 m na borda do perímetro de alerta.
+  - **Aviões (ADS-B):** atualização rápida a cada **3,5 s** no `adsb.lol`, prioridade de fonte (impede o OpenSky de sobrescrever posições mais recentes do `adsb.lol`), fallback `alt_geom`, previsão suave em curvas e histerese de +600 m / +350 m alt no perímetro.
 - **Seletor Instantâneo no Topo (`🚌 Só Ônibus` | `✈️ Só Aviões` | `🔀 Ambos`):** alterna em 1 toque os cards de telemetria, camadas do mapa, anéis de alerta, histórico e HUD OLED — com enquadramento automático de câmera.
 - **Radar Aéreo Ampliado (até 180 km):**
   - Cobertura de todo o Rio de Janeiro (GIG, SDU, Costa Verde, Serra e Região dos Lagos) fundindo `adsb.lol` (`dist/100`) e `OpenSky Network`.
@@ -29,7 +35,7 @@ Este aplicativo foi criado como uma **extensão mobile nativa** (Kotlin + Jetpac
   - Bússola e ângulo de elevação no céu em tempo real (ex.: `👁 NE 24°`) para localizar o avião olhando pela janela.
 - **Motor 1 Hz de Alta Precisão para Ônibus / BRT:**
   - *Polling* condicional via `ETag` e sincronização de relógio com o servidor da Prefeitura do Rio (`dados.mobilidade.rio`).
-  - *Map-matching* exato nas duas pistas da Av. Dom Hélder Câmara (`Vindo NS >CTR` e `Indo NS >NS`), compensação dinâmica de lag GPS (0–130%, padrão 95%), ETA e contagem automática de passagens diárias.
+  - *Map-matching* exato nas duas pistas da Av. Dom Hélder Câmara (`Vindo NS >CTR` e `Indo NS >NS`), ETA e contagem automática de passagens diárias.
   - Suporte a qualquer linha de ônibus ou BRT do Rio.
 - **Mapa Interativo Nativo (osmdroid + Canvas 60fps):**
   - 4 estilos de mapa: *Mapa Escuro (Radar)*, *Google Ruas*, *Google Satélite* e *OpenStreetMap*.

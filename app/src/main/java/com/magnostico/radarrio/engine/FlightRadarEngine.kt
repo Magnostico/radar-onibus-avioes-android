@@ -49,11 +49,21 @@ private data class AircraftRaw(
     var vrMs: Double,
     var posTs: Double,
     var lastSeen: Double,
+    var lastAdsbLolTs: Double,
     var reg: String,
     var icaoType: String,
     var modelHint: String,
     var fonte: String,
     val trail: MutableList<Pair<Double, Double>>,
+    // Smooth kinematic & hysteresis state
+    var turnRateDegS: Double = 0.0,
+    var dispLat: Double = lat,
+    var dispLon: Double = lon,
+    var dispAltM: Double = altM,
+    var dispTrack: Double = track ?: 0.0,
+    var lastStepS: Double = lastSeen,
+    var inAlertState: Boolean = false,
+    var inRangeState: Boolean = false,
 )
 
 class FlightRadarEngine(
@@ -107,6 +117,10 @@ class FlightRadarEngine(
     private fun guessAirline(callsign: String): String {
         val cs = callsign.trim().uppercase(Locale.US)
         return if (cs.length >= 3) AIRLINE_PREFIXES[cs.substring(0, 3)] ?: "" else ""
+    }
+
+    private fun signedAngleDelta(fromDeg: Double, toDeg: Double): Double {
+        return ((toDeg - fromDeg + 540.0) % 360.0) - 180.0
     }
 
     private fun checkDayRolloverLocked() {
@@ -163,7 +177,7 @@ class FlightRadarEngine(
             if (kind == "ac") {
                 val req = Request.Builder()
                     .url("https://api.adsbdb.com/v0/aircraft/$key")
-                    .header("User-Agent", "RadarRioAndroid/1.0")
+                    .header("User-Agent", "RadarRioAndroid/1.2")
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
@@ -194,7 +208,7 @@ class FlightRadarEngine(
             } else if (kind == "rt") {
                 val req = Request.Builder()
                     .url("https://api.adsbdb.com/v0/callsign/$key")
-                    .header("User-Agent", "RadarRioAndroid/1.0")
+                    .header("User-Agent", "RadarRioAndroid/1.2")
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
@@ -230,42 +244,85 @@ class FlightRadarEngine(
         }
     }
 
-    private fun upsertAircraftLocked(rec: AircraftRaw, now: Double) {
+    private fun upsertAircraftLocked(rec: AircraftRaw, now: Double, fromAdsbLol: Boolean) {
         val cur = aircraftRaw[rec.icao24]
         if (cur == null) {
             aircraftRaw[rec.icao24] = rec
-        } else {
-            if (rec.posTs >= cur.posTs - 1.0) {
-                val moved = GeoMath.distMeters(cur.lat, cur.lon, rec.lat, rec.lon)
-                cur.lat = rec.lat
-                cur.lon = rec.lon
-                cur.altM = rec.altM
-                cur.velMs = rec.velMs
-                if (rec.track != null) cur.track = rec.track
-                cur.vrMs = rec.vrMs
-                cur.posTs = rec.posTs
-                cur.fonte = rec.fonte
-                if (moved > 120.0) {
-                    cur.trail.add(rec.lat to rec.lon)
-                    if (cur.trail.size > 28) {
-                        cur.trail.removeAt(0)
-                    }
-                }
-            }
-            if (rec.callsign.isNotEmpty()) cur.callsign = rec.callsign
-            if (rec.reg.isNotEmpty()) cur.reg = rec.reg
-            if (rec.icaoType.isNotEmpty()) cur.icaoType = rec.icaoType
-            if (rec.modelHint.isNotEmpty()) cur.modelHint = rec.modelHint
-            cur.lastSeen = now
+            queueEnrichLocked(rec.icao24, rec.callsign)
+            return
         }
-        queueEnrichLocked(rec.icao24, aircraftRaw[rec.icao24]?.callsign ?: "")
+
+        // Metadata is always safe to merge
+        if (rec.callsign.isNotEmpty()) cur.callsign = rec.callsign
+        if (rec.reg.isNotEmpty()) cur.reg = rec.reg
+        if (rec.icaoType.isNotEmpty()) cur.icaoType = rec.icaoType
+        if (rec.modelHint.isNotEmpty()) cur.modelHint = rec.modelHint
+        cur.lastSeen = now
+
+        // Anti-ping-pong source priority:
+        // If adsb.lol updated this aircraft within the last 22s, never let OpenSky overwrite its kinematics!
+        if (!fromAdsbLol && (now - cur.lastAdsbLolTs) < 22.0) {
+            queueEnrichLocked(rec.icao24, cur.callsign)
+            return
+        }
+
+        if (fromAdsbLol) {
+            cur.lastAdsbLolTs = now
+        }
+
+        val dtPos = rec.posTs - cur.posTs
+        val moved = GeoMath.distMeters(cur.lat, cur.lon, rec.lat, rec.lon)
+
+        // Strict monotonic timestamp guard: ignore older/duplicate positions so planes never snap backwards
+        val isNewerFix = (dtPos > 0.25) || (dtPos >= -0.05 && moved > 25.0)
+        if (isNewerFix) {
+            // Reject impossible teleport glitches (> 420 m/s = 1512 km/h)
+            val safeDt = max(1.0, dtPos)
+            if (moved > 1500.0 && (moved / safeDt) > 420.0) {
+                queueEnrichLocked(rec.icao24, cur.callsign)
+                return
+            }
+
+            // Estimate gentle turn rate (deg/s) for curved approaches into GIG/SDU
+            if (rec.track != null && cur.track != null && dtPos in 1.0..15.0) {
+                val dTrk = signedAngleDelta(cur.track!!, rec.track!!)
+                val obsRate = (dTrk / dtPos).coerceIn(-3.5, 3.5)
+                cur.turnRateDegS = 0.55 * cur.turnRateDegS + 0.45 * obsRate
+            } else if (dtPos > 15.0) {
+                cur.turnRateDegS = 0.0
+            }
+
+            cur.lat = rec.lat
+            cur.lon = rec.lon
+            cur.altM = rec.altM
+            cur.velMs = if (rec.velMs > 5.0) (0.3 * cur.velMs + 0.7 * rec.velMs) else rec.velMs
+            if (rec.track != null) cur.track = rec.track
+            cur.vrMs = 0.4 * cur.vrMs + 0.6 * rec.vrMs
+            cur.posTs = rec.posTs
+            cur.fonte = rec.fonte
+        }
+
+        queueEnrichLocked(rec.icao24, cur.callsign)
+    }
+
+    private fun parseAltitudeMeters(a: JSONObject): Double? {
+        val baro = a.opt("alt_baro")
+        if (baro != null && baro != JSONObject.NULL) {
+            if (baro.toString() == "ground") return null
+            baro.toString().toDoubleOrNull()?.let { return it * 0.3048 }
+        }
+        val geom = a.opt("alt_geom")
+        if (geom != null && geom != JSONObject.NULL) {
+            geom.toString().toDoubleOrNull()?.let { return it * 0.3048 }
+        }
+        return null
     }
 
     private fun pollAdsbLol(): Boolean {
         val cfg = getConfig()
         val url = "https://api.adsb.lol/v2/lat/${"%.5f".format(Locale.US, cfg.homeLat)}/lon/${"%.5f".format(Locale.US, cfg.homeLon)}/dist/100"
         return try {
-            val req = Request.Builder().url(url).header("User-Agent", "RadarRioAndroid/1.0").build()
+            val req = Request.Builder().url(url).header("User-Agent", "RadarRioAndroid/1.2").build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return false
                 val body = resp.body?.string() ?: return false
@@ -277,11 +334,8 @@ class FlightRadarEngine(
                     for (i in 0 until acList.length()) {
                         val a = acList.optJSONObject(i) ?: continue
                         if (!a.has("lat") || !a.has("lon")) continue
-                        val altObj = a.opt("alt_baro") ?: continue
-                        if (altObj.toString() == "ground") continue
-                        val altFt = altObj.toString().toDoubleOrNull() ?: continue
-                        val altM = altFt * 0.3048
-                        if (altM < 30.0) continue
+                        val altM = parseAltitudeMeters(a) ?: continue
+                        if (altM < 15.0) continue
 
                         val icao = a.optString("hex", "").trim().lowercase(Locale.US)
                         if (icao.isEmpty()) continue
@@ -306,19 +360,20 @@ class FlightRadarEngine(
                             vrMs = vrFpm * 0.00508,
                             posTs = now - seenPos,
                             lastSeen = now,
+                            lastAdsbLolTs = now,
                             reg = a.optString("r", "").trim(),
                             icaoType = a.optString("t", "").trim(),
                             modelHint = a.optString("desc", "").trim(),
                             fonte = "adsb.lol",
                             trail = mutableListOf(lat to lon),
                         )
-                        upsertAircraftLocked(rec, now)
+                        upsertAircraftLocked(rec, now, fromAdsbLol = true)
                     }
                     lastAdsblolTs = now
                     lastStatus = lastStatus.copy(
                         ok = true,
                         erro = "",
-                        fonte = if (now < openskyBackoffUntil) "adsb.lol (OpenSky pausa)" else "adsb.lol + OpenSky",
+                        fonte = if (now < openskyBackoffUntil) "adsb.lol 3.5s (OpenSky pausa)" else "adsb.lol 3.5s + OpenSky",
                         atualizadoEm = nowTimeRio(),
                     )
                 }
@@ -349,7 +404,7 @@ class FlightRadarEngine(
         )
 
         return try {
-            val req = Request.Builder().url(url).header("User-Agent", "RadarRioAndroid/1.0").build()
+            val req = Request.Builder().url(url).header("User-Agent", "RadarRioAndroid/1.2").build()
             httpClient.newCall(req).execute().use { resp ->
                 resp.header("X-Rate-Limit-Remaining")?.toIntOrNull()?.let { openskyRemaining = it }
                 if (resp.code == 429) {
@@ -374,7 +429,7 @@ class FlightRadarEngine(
                             s.length() > 13 && !s.isNull(13) -> s.optDouble(13, 0.0)
                             else -> 0.0
                         }
-                        if (altV < 30.0) continue
+                        if (altV < 15.0) continue
 
                         val lonV = s.optDouble(5)
                         val latV = s.optDouble(6)
@@ -396,20 +451,21 @@ class FlightRadarEngine(
                             vrMs = if (!s.isNull(11)) s.optDouble(11, 0.0) else 0.0,
                             posTs = tPos,
                             lastSeen = tNow,
+                            lastAdsbLolTs = 0.0,
                             reg = "",
                             icaoType = "",
                             modelHint = "",
                             fonte = "OpenSky",
                             trail = mutableListOf(latV to lonV),
                         )
-                        upsertAircraftLocked(rec, tNow)
+                        upsertAircraftLocked(rec, tNow, fromAdsbLol = false)
                     }
                     lastOpenskyTs = tNow
                     lastStatus = lastStatus.copy(
                         ok = true,
                         erro = "",
                         openskyCota = openskyRemaining,
-                        fonte = "OpenSky + adsb.lol",
+                        fonte = "adsb.lol 3.5s + OpenSky",
                         atualizadoEm = nowTimeRio(),
                     )
                 }
@@ -439,7 +495,8 @@ class FlightRadarEngine(
 
     fun pollIfDue(force: Boolean = false) {
         val now = nowS()
-        if (force || (now - lastAdsblolTs) >= 10.0) {
+        // High-cadence 3.5s polling on adsb.lol for ultra-smooth live aircraft motion!
+        if (force || (now - lastAdsblolTs) >= 3.5) {
             pollAdsbLol()
         }
         if (force || (now - lastOpenskyTs) >= openskyIntervalS()) {
@@ -452,7 +509,7 @@ class FlightRadarEngine(
             if (lastStatus.ok) {
                 lastStatus = lastStatus.copy(
                     atualizadoEm = nowTimeRio(),
-                    fonte = if (tNow < openskyBackoffUntil) "adsb.lol (OpenSky pausa)" else lastStatus.fonte,
+                    fonte = if (tNow < openskyBackoffUntil) "adsb.lol 3.5s (OpenSky pausa)" else lastStatus.fonte,
                 )
             }
         }
@@ -471,22 +528,83 @@ class FlightRadarEngine(
             val list = ArrayList<FlightItem>(aircraftRaw.size)
 
             for ((icao, rec) in aircraftRaw) {
-                val ageS = (now - rec.posTs).coerceIn(0.0, 50.0)
+                val dtStep = (now - rec.lastStepS).coerceIn(0.1, 3.0)
+                rec.lastStepS = now
+
+                val rawAgeS = (now - rec.posTs).coerceIn(0.0, 50.0)
+                // Smoothly damped dead-reckoning horizon (exact up to 12s, gentle saturation up to ~22s)
+                val effAgeS = if (rawAgeS <= 12.0) {
+                    rawAgeS
+                } else {
+                    12.0 + 10.0 * (1.0 - exp(-(rawAgeS - 12.0) / 10.0))
+                }
+
                 val trk = rec.track
                 val velMs = rec.velMs
                 val vrMs = rec.vrMs
 
-                val (estLat, estLon) = if (trk != null && velMs >= 15.0) {
-                    GeoMath.advanceCoord(rec.lat, rec.lon, trk, velMs * ageS)
+                // Predict target with gentle curved turn compensation
+                val targetTrk = if (trk != null) {
+                    val turnDelta = (rec.turnRateDegS * min(effAgeS, 8.0)).coerceIn(-25.0, 25.0)
+                    (trk + turnDelta + 360.0) % 360.0
+                } else rec.dispTrack
+
+                val avgTrk = if (trk != null) {
+                    val turnDelta = (rec.turnRateDegS * min(effAgeS, 8.0) * 0.5).coerceIn(-12.5, 12.5)
+                    (trk + turnDelta + 360.0) % 360.0
+                } else null
+
+                val (targetLat, targetLon) = if (avgTrk != null && velMs >= 15.0) {
+                    GeoMath.advanceCoord(rec.lat, rec.lon, avgTrk, velMs * effAgeS)
                 } else {
                     rec.lat to rec.lon
                 }
+                val targetAltM = max(15.0, rec.altM + vrMs * min(effAgeS, 15.0))
 
-                val estAltM = max(30.0, rec.altM + vrMs * min(ageS, 25.0))
+                // Smoothly step display state forward and blend toward target (zero snaps/jumps!)
+                val gapM = GeoMath.distMeters(rec.dispLat, rec.dispLon, targetLat, targetLon)
+                if (gapM > 4000.0) {
+                    rec.dispLat = targetLat
+                    rec.dispLon = targetLon
+                    rec.dispTrack = targetTrk
+                    rec.dispAltM = targetAltM
+                } else {
+                    val (predLat, predLon) = if (velMs >= 15.0 && rawAgeS < 25.0) {
+                        GeoMath.advanceCoord(rec.dispLat, rec.dispLon, rec.dispTrack, velMs * dtStep)
+                    } else {
+                        rec.dispLat to rec.dispLon
+                    }
+                    val alpha = 1.0 - exp(-dtStep / 1.4)
+                    rec.dispLat = predLat + (targetLat - predLat) * alpha
+                    rec.dispLon = predLon + (targetLon - predLon) * alpha
+                    val dTrk = signedAngleDelta(rec.dispTrack, targetTrk)
+                    rec.dispTrack = (rec.dispTrack + dTrk * alpha + 360.0) % 360.0
+                    rec.dispAltM += (targetAltM - rec.dispAltM) * alpha
+                }
+
+                // Append smoothed position to trail (every > 180m) so flight paths stay silky smooth
+                val lastTrail = rec.trail.lastOrNull()
+                if (lastTrail == null || GeoMath.distMeters(lastTrail.first, lastTrail.second, rec.dispLat, rec.dispLon) > 180.0) {
+                    rec.trail.add(rec.dispLat to rec.dispLon)
+                    if (rec.trail.size > 36) {
+                        rec.trail.removeAt(0)
+                    }
+                }
+
+                val estLat = rec.dispLat
+                val estLon = rec.dispLon
+                val estAltM = rec.dispAltM
                 val altFt = (estAltM * 3.28084).roundToInt()
 
                 val distH = GeoMath.distMeters(homeLat, homeLon, estLat, estLon)
-                if (distH > 180000.0) continue
+                // Range cutoff hysteresis: enter <= 180 km, stay visible until > 186 km
+                val maxVisibleM = if (rec.inRangeState) 186000.0 else 180000.0
+                if (distH > maxVisibleM) {
+                    rec.inRangeState = false
+                    rec.inAlertState = false
+                    continue
+                }
+                rec.inRangeState = true
 
                 val dist3d = hypot(distH, estAltM)
                 val brgFromHome = GeoMath.calcBearing(homeLat, homeLon, estLat, estLon)
@@ -525,7 +643,13 @@ class FlightRadarEngine(
                     "Rota não informada"
                 }
 
-                val emAlerta = (distH <= alertaAviaoM && estAltM <= altMaxAlertaM)
+                // Alert perimeter hysteresis (+600m horiz, +350m alt) so aircraft never flicker in/out!
+                val emAlerta = if (rec.inAlertState) {
+                    distH <= (alertaAviaoM + 600.0) && estAltM <= (altMaxAlertaM + 350.0)
+                } else {
+                    distH <= alertaAviaoM && estAltM <= altMaxAlertaM
+                }
+                rec.inAlertState = emAlerta
 
                 if (emAlerta && (now - (countedTs[icao] ?: 0.0)) > 900.0) {
                     countedTs[icao] = now
@@ -562,7 +686,7 @@ class FlightRadarEngine(
                         altM = estAltM.roundToInt(),
                         altFt = altFt,
                         velKmh = (velMs * 3.6).roundToInt(),
-                        track = trk ?: 0.0,
+                        track = rec.dispTrack,
                         vrMs = vrMs,
                         vTrend = vTrend,
                         distM = distH,
@@ -570,7 +694,7 @@ class FlightRadarEngine(
                         dirSigla = dirSigla,
                         dirNome = dirNome,
                         elevDeg = elevDeg,
-                        idadeS = ageS.roundToInt(),
+                        idadeS = rawAgeS.roundToInt(),
                         fonte = rec.fonte,
                         emAlerta = emAlerta,
                         trail = rec.trail.toList(),

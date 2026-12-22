@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import com.magnostico.radarrio.data.*
 import com.magnostico.radarrio.engine.GeoMath
+import kotlinx.coroutines.isActive
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.tileprovider.tilesource.XYTileSource
@@ -21,6 +22,18 @@ sealed class MapCameraCommand {
     data class FitAirAlertCircle(val lat: Double, val lon: Double, val radiusM: Int, val seq: Long = System.nanoTime()) : MapCameraCommand()
     data class FitActiveTargets(val seq: Long = System.nanoTime()) : MapCameraCommand()
 }
+
+private class VisualTrackState(
+    var curLat: Double,
+    var curLon: Double,
+    var curBearing: Double,
+    var anchorLat: Double,
+    var anchorLon: Double,
+    var targetBearing: Double,
+    var velMs: Double,
+    var anchorTimeNs: Long,
+    var moving: Boolean,
+)
 
 private fun tileSourceFor(style: MapTileStyle): OnlineTileSourceBase = when (style) {
     MapTileStyle.CARTO_DARK -> XYTileSource(
@@ -54,14 +67,17 @@ private fun tileSourceFor(style: MapTileStyle): OnlineTileSourceBase = when (sty
     MapTileStyle.OSM_STANDARD -> TileSourceFactory.MAPNIK
 }
 
+private fun shortestAngleDelta(fromDeg: Double, toDeg: Double): Double =
+    ((toDeg - fromDeg + 540.0) % 360.0) - 180.0
+
 /**
- * Custom high-performance Canvas overlay rendering:
+ * Custom 60 FPS Canvas overlay rendering:
  *  - 2 corridor lanes (Av. Dom Helder Camara) + milestones
- *  - 3 alert radius rings (urgent bus, bus alert, airplane 4km)
+ *  - 3 alert radius rings (urgent bus, bus alert, airplane alert)
  *  - GPS raw ghost dots & dashed link lines
- *  - Flight trails & rotated airplane vector icons + altitude pills
- *  - Directional bus markers with speed/distance tags
- *  - Home reference beacon + tap hit-testing for buses/planes/home move
+ *  - Smooth 60 FPS interpolated buses with crisp vector Bus icon + rotating heading arrow
+ *  - Smooth 60 FPS interpolated airplanes with live-attached flight trails & rotated aircraft silhouette
+ *  - Home reference beacon + tap hit-testing
  */
 private class RadarCanvasOverlay(
     private val density: Float,
@@ -72,6 +88,11 @@ private class RadarCanvasOverlay(
 
     var snapshot: RadarSnapshot = RadarSnapshot()
     var pinUnlocked: Boolean = false
+
+    private val busVisuals = HashMap<String, VisualTrackState>()
+    private val flightVisuals = HashMap<String, VisualTrackState>()
+    private var lastFrameNs: Long = 0L
+    private var animPhase: Float = 0f
 
     private val busHitAreas = mutableListOf<Pair<RectF, BusVehicle>>()
     private val flightHitAreas = mutableListOf<Pair<RectF, FlightItem>>()
@@ -144,6 +165,144 @@ private class RadarCanvasOverlay(
     private val reusePt = Point()
     private val reusePt2 = Point()
     private val reusePath = Path()
+    private val reuseRect = RectF()
+
+    private var lastSyncedSnap: RadarSnapshot? = null
+
+    fun syncTargets(snap: RadarSnapshot) {
+        if (snap === lastSyncedSnap) return
+        lastSyncedSnap = snap
+        snapshot = snap
+        val nowNs = System.nanoTime()
+
+        val activeBusIds = HashSet<String>(snap.buses.size)
+        for (bus in snap.buses) {
+            activeBusIds.add(bus.id)
+            val brg = bus.bearing ?: busVisuals[bus.id]?.targetBearing ?: 0.0
+            val reportedVelMs = bus.velKmh / 3.6
+            val st = busVisuals[bus.id]
+            if (st == null) {
+                busVisuals[bus.id] = VisualTrackState(
+                    curLat = bus.lat,
+                    curLon = bus.lon,
+                    curBearing = brg,
+                    anchorLat = bus.lat,
+                    anchorLon = bus.lon,
+                    targetBearing = brg,
+                    velMs = reportedVelMs,
+                    anchorTimeNs = nowNs,
+                    moving = bus.velKmh >= 3 && bus.idadeS < 40,
+                )
+            } else {
+                val movedAnchor = GeoMath.distMeters(st.anchorLat, st.anchorLon, bus.lat, bus.lon)
+                val dtAnchorS = ((nowNs - st.anchorTimeNs) / 1e9).coerceAtLeast(0.25)
+                val curGap = GeoMath.distMeters(st.curLat, st.curLon, bus.lat, bus.lon)
+                if (curGap > 1200.0) {
+                    st.curLat = bus.lat
+                    st.curLon = bus.lon
+                    st.curBearing = brg
+                }
+                if (movedAnchor >= 0.8) {
+                    val obsVel = (movedAnchor / dtAnchorS).coerceIn(0.0, 24.0)
+                    st.anchorLat = bus.lat
+                    st.anchorLon = bus.lon
+                    st.targetBearing = brg
+                    st.velMs = if (reportedVelMs > 0.8) (0.5 * reportedVelMs + 0.5 * obsVel) else obsVel
+                    st.anchorTimeNs = nowNs
+                    st.moving = st.velMs >= 0.8 && bus.idadeS < 45
+                } else if (dtAnchorS >= 0.9) {
+                    // Authoritative engine held position (e.g. stopped at traffic light): stop gently without oscillating
+                    st.moving = false
+                    st.velMs = 0.0
+                    st.targetBearing = brg
+                }
+            }
+        }
+        busVisuals.keys.retainAll(activeBusIds)
+
+        val activeFlightIds = HashSet<String>(snap.flights.size)
+        for (fl in snap.flights) {
+            activeFlightIds.add(fl.icao24)
+            val reportedVelMs = fl.velKmh / 3.6
+            val st = flightVisuals[fl.icao24]
+            if (st == null) {
+                flightVisuals[fl.icao24] = VisualTrackState(
+                    curLat = fl.lat,
+                    curLon = fl.lon,
+                    curBearing = fl.track,
+                    anchorLat = fl.lat,
+                    anchorLon = fl.lon,
+                    targetBearing = fl.track,
+                    velMs = reportedVelMs,
+                    anchorTimeNs = nowNs,
+                    moving = fl.velKmh >= 40 && fl.idadeS < 35,
+                )
+            } else {
+                val movedAnchor = GeoMath.distMeters(st.anchorLat, st.anchorLon, fl.lat, fl.lon)
+                val dtAnchorS = ((nowNs - st.anchorTimeNs) / 1e9).coerceAtLeast(0.25)
+                val curGap = GeoMath.distMeters(st.curLat, st.curLon, fl.lat, fl.lon)
+                if (curGap > 5000.0) {
+                    st.curLat = fl.lat
+                    st.curLon = fl.lon
+                    st.curBearing = fl.track
+                }
+                if (movedAnchor >= 5.0) {
+                    val obsVel = (movedAnchor / dtAnchorS).coerceIn(0.0, 340.0)
+                    st.anchorLat = fl.lat
+                    st.anchorLon = fl.lon
+                    st.targetBearing = fl.track
+                    st.velMs = if (reportedVelMs > 10.0) (0.65 * reportedVelMs + 0.35 * obsVel) else obsVel
+                    st.anchorTimeNs = nowNs
+                    st.moving = st.velMs >= 10.0 && fl.idadeS < 35
+                } else if (dtAnchorS >= 1.5) {
+                    st.moving = false
+                    st.velMs = 0.0
+                    st.targetBearing = fl.track
+                }
+            }
+        }
+        flightVisuals.keys.retainAll(activeFlightIds)
+    }
+
+    /**
+     * Advances every bus and airplane smoothly at 60 FPS using sub-second dead-reckoning
+     * plus exponential convergence toward the latest authoritative 1 Hz anchor.
+     */
+    fun stepAnimation(frameTimeNs: Long): Boolean {
+        val dtS = if (lastFrameNs == 0L) 0.016 else ((frameTimeNs - lastFrameNs) / 1e9).coerceIn(0.001, 0.06)
+        lastFrameNs = frameTimeNs
+        animPhase = ((animPhase + dtS.toFloat() * 0.85f) % 1f)
+
+        val busAlpha = 1.0 - exp(-dtS / 0.55)
+        val busBrgAlpha = 1.0 - exp(-dtS / 0.35)
+        for (st in busVisuals.values) {
+            val elapsed = ((frameTimeNs - st.anchorTimeNs) / 1e9).coerceIn(0.0, 1.15)
+            val (refLat, refLon) = if (st.moving && st.velMs > 0.5) {
+                GeoMath.advanceCoord(st.anchorLat, st.anchorLon, st.targetBearing, st.velMs * elapsed)
+            } else {
+                st.anchorLat to st.anchorLon
+            }
+            st.curLat += (refLat - st.curLat) * busAlpha
+            st.curLon += (refLon - st.curLon) * busAlpha
+            st.curBearing = (st.curBearing + shortestAngleDelta(st.curBearing, st.targetBearing) * busBrgAlpha + 360.0) % 360.0
+        }
+
+        val flAlpha = 1.0 - exp(-dtS / 0.45)
+        val flBrgAlpha = 1.0 - exp(-dtS / 0.40)
+        for (st in flightVisuals.values) {
+            val elapsed = ((frameTimeNs - st.anchorTimeNs) / 1e9).coerceIn(0.0, 1.25)
+            val (refLat, refLon) = if (st.moving && st.velMs > 10.0) {
+                GeoMath.advanceCoord(st.anchorLat, st.anchorLon, st.targetBearing, st.velMs * elapsed)
+            } else {
+                st.anchorLat to st.anchorLon
+            }
+            st.curLat += (refLat - st.curLat) * flAlpha
+            st.curLon += (refLon - st.curLon) * flAlpha
+            st.curBearing = (st.curBearing + shortestAngleDelta(st.curBearing, st.targetBearing) * flBrgAlpha + 360.0) % 360.0
+        }
+
+        return busVisuals.isNotEmpty() || flightVisuals.isNotEmpty()
+    }
 
     override fun draw(canvas: Canvas, mapView: MapView, shadow: Boolean) {
         if (shadow) return
@@ -205,10 +364,16 @@ private class RadarCanvasOverlay(
         // 3) Home Pin
         drawHomeBeacon(canvas, hx, hy)
 
-        // 4) Buses (GPS Ghost + Marker + Direction Arrow + Tag)
+        // 4) Buses (Smooth 60 FPS position + Crisp Vector Bus Icon + Animated Heading Arrow)
         if (showBus) {
+            val showLinePrefix = cfg.filtroLinha.isBlank()
             snap.buses.forEach { bus ->
-                proj.toPixels(GeoPoint(bus.lat, bus.lon), reusePt)
+                val vis = busVisuals[bus.id]
+                val drawLat = vis?.curLat ?: bus.lat
+                val drawLon = vis?.curLon ?: bus.lon
+                val drawBrg = vis?.curBearing ?: bus.bearing
+
+                proj.toPixels(GeoPoint(drawLat, drawLon), reusePt)
                 val bx = reusePt.x.toFloat()
                 val by = reusePt.y.toFloat()
                 if (bx < -100 || bx > canvas.width + 100 || by < -100 || by > canvas.height + 100) return@forEach
@@ -216,7 +381,7 @@ private class RadarCanvasOverlay(
                 if (cfg.mostrarSombraGps && bus.avancoM >= 8) {
                     proj.toPixels(GeoPoint(bus.rawLat, bus.rawLon), reusePt2)
                     canvas.drawLine(reusePt2.x.toFloat(), reusePt2.y.toFloat(), bx, by, ghostLinePaint)
-                    canvas.drawCircle(reusePt2.x.toFloat(), reusePt2.y.toFloat(), 3.5f * density, ghostDotPaint)
+                    canvas.drawCircle(reusePt2.x.toFloat(), reusePt2.y.toFloat(), 3.2f * density, ghostDotPaint)
                 }
 
                 val bodyColor = when {
@@ -235,50 +400,61 @@ private class RadarCanvasOverlay(
                     else -> Color.rgb(148, 163, 184)
                 }
 
-                bus.bearing?.let { brg ->
+                // Animated live pulse ring for moving or alert buses
+                if (bus.emAlerta) {
+                    val pulseR = (15f + 11f * animPhase) * density
+                    val pulseAlpha = ((1f - animPhase) * 145f).toInt().coerceIn(0, 255)
+                    fillPaint.color = Color.argb(pulseAlpha, 239, 68, 68)
+                    canvas.drawCircle(bx, by, pulseR, fillPaint)
+                } else if (bus.velKmh >= 4) {
+                    val pulseR = (14.5f + 6.5f * animPhase) * density
+                    val pulseAlpha = ((1f - animPhase) * 85f).toInt().coerceIn(0, 255)
+                    strokePaint.color = Color.argb(pulseAlpha, Color.red(borderCol), Color.green(borderCol), Color.blue(borderCol))
+                    strokePaint.strokeWidth = 1.6f * density
+                    canvas.drawCircle(bx, by, pulseR, strokePaint)
+                }
+
+                // Smoothly rotated directional chevron/arrow
+                if (drawBrg != null) {
                     canvas.save()
                     canvas.translate(bx, by)
-                    canvas.rotate(brg.toFloat())
+                    canvas.rotate(drawBrg.toFloat())
                     reusePath.reset()
-                    val r = 13.5f * density
-                    reusePath.moveTo(0f, -r - 7f * density)
-                    reusePath.lineTo(-5.5f * density, -r + 1f * density)
-                    reusePath.lineTo(5.5f * density, -r + 1f * density)
+                    val r = 15.5f * density
+                    reusePath.moveTo(0f, -r - 7.5f * density)
+                    reusePath.lineTo(-6f * density, -r + 1.5f * density)
+                    reusePath.lineTo(6f * density, -r + 1.5f * density)
                     reusePath.close()
                     fillPaint.color = Color.rgb(253, 224, 71)
                     canvas.drawPath(reusePath, fillPaint)
+                    strokePaint.color = Color.rgb(15, 23, 42)
+                    strokePaint.strokeWidth = 1f * density
+                    canvas.drawPath(reusePath, strokePaint)
                     canvas.restore()
                 }
 
-                if (bus.emAlerta) {
-                    fillPaint.color = Color.argb(85, 239, 68, 68)
-                    canvas.drawCircle(bx, by, 18f * density, fillPaint)
-                }
+                // Crisp Vector Bus Marker Badge
+                drawBusMarkerIcon(canvas, bx, by, bodyColor)
 
-                val rad = 12f * density
-                fillPaint.color = bodyColor
-                canvas.drawCircle(bx, by, rad, fillPaint)
-                strokePaint.color = Color.WHITE
-                strokePaint.strokeWidth = 2f * density
-                canvas.drawCircle(bx, by, rad, strokePaint)
-
-                textPaint.textSize = 9.5f * density
-                textPaint.color = Color.WHITE
-                val shortLine = bus.linha.filter { it.isDigit() }.takeLast(3).ifEmpty { "B" }
-                canvas.drawText(shortLine, bx, by + 3.5f * density, textPaint)
-
+                // Distance + Speed pill underneath
                 val distTxt = GeoMath.formatDist(bus.distM, bus.recemPassou)
-                val tagBg = if (bus.emAlerta) Color.rgb(185, 28, 28) else Color.argb(230, 15, 23, 42)
-                drawPill(canvas, bx, by + 21f * density, "$distTxt • ${bus.velKmh}km/h", tagBg, borderCol, Color.WHITE, 9.5f)
+                val labelTxt = if (showLinePrefix) "${bus.linha} • $distTxt • ${bus.velKmh}km/h" else "$distTxt • ${bus.velKmh}km/h"
+                val tagBg = if (bus.emAlerta) Color.rgb(185, 28, 28) else Color.argb(232, 15, 23, 42)
+                drawPill(canvas, bx, by + 23.5f * density, labelTxt, tagBg, borderCol, Color.WHITE, 9.5f)
 
-                busHitAreas.add(RectF(bx - 28f * density, by - 22f * density, bx + 28f * density, by + 30f * density) to bus)
+                busHitAreas.add(RectF(bx - 30f * density, by - 24f * density, bx + 30f * density, by + 32f * density) to bus)
             }
         }
 
-        // 5) Airplanes (Trails + Rotated Vector Aircraft + Tag)
+        // 5) Airplanes (Smooth 60 FPS Position + Live Trail + Rotated Vector Aircraft)
         if (showAir) {
             snap.flights.forEach { fl ->
-                proj.toPixels(GeoPoint(fl.lat, fl.lon), reusePt)
+                val vis = flightVisuals[fl.icao24]
+                val drawLat = vis?.curLat ?: fl.lat
+                val drawLon = vis?.curLon ?: fl.lon
+                val drawTrk = vis?.curBearing ?: fl.track
+
+                proj.toPixels(GeoPoint(drawLat, drawLon), reusePt)
                 val px = reusePt.x.toFloat()
                 val py = reusePt.y.toFloat()
 
@@ -289,29 +465,97 @@ private class RadarCanvasOverlay(
                     else -> Color.rgb(56, 189, 248)
                 }
 
-                // Draw trail
-                if (fl.trail.size >= 2) {
+                // Draw trail attached continuously to the live animated plane position
+                if (fl.trail.isNotEmpty()) {
                     trailPaint.color = Color.argb(145, Color.red(planeCol), Color.green(planeCol), Color.blue(planeCol))
-                    drawPolyline(canvas, proj, fl.trail, trailPaint)
+                    drawPolylineWithTail(canvas, proj, fl.trail, px, py, trailPaint)
                 }
 
                 if (px < -100 || px > canvas.width + 100 || py < -100 || py > canvas.height + 100) return@forEach
 
                 if (fl.emAlerta) {
-                    fillPaint.color = Color.argb(85, 217, 70, 239)
-                    canvas.drawCircle(px, py, 20f * density, fillPaint)
+                    val pulseR = (16f + 12f * animPhase) * density
+                    val pulseAlpha = ((1f - animPhase) * 140f).toInt().coerceIn(0, 255)
+                    fillPaint.color = Color.argb(pulseAlpha, 217, 70, 239)
+                    canvas.drawCircle(px, py, pulseR, fillPaint)
                 }
 
-                drawAirplaneVector(canvas, px, py, fl.track.toFloat(), planeCol)
+                drawAirplaneVector(canvas, px, py, drawTrk.toFloat(), planeCol)
 
                 val altTxt = if (fl.altM >= 1000) "${"%.1f".format(fl.altM / 1000.0)}km" else "${fl.altM}m"
-                val tagBg = if (fl.emAlerta) Color.rgb(147, 51, 234) else Color.argb(230, 30, 12, 48)
+                val tagBg = if (fl.emAlerta) Color.rgb(147, 51, 234) else Color.argb(232, 30, 12, 48)
                 val tagBorder = if (fl.emAlerta) Color.rgb(253, 224, 71) else Color.rgb(192, 132, 252)
                 drawPill(canvas, px, py + 20f * density, "${fl.callsign} • $altTxt", tagBg, tagBorder, Color.WHITE, 9.5f)
 
                 flightHitAreas.add(RectF(px - 30f * density, py - 24f * density, px + 30f * density, py + 30f * density) to fl)
             }
         }
+    }
+
+    /**
+     * Draws a crisp, unmistakable high-DPI vector Bus icon inside a colored circular badge:
+     * outer drop-shadow badge + white rim + bus body + destination bar + panoramic windshield +
+     * glowing headlights + side mirrors + tires.
+     */
+    private fun drawBusMarkerIcon(canvas: Canvas, cx: Float, cy: Float, badgeColor: Int) {
+        val d = density
+        val rad = 14.5f * d
+
+        // Subtle dark drop halo for map contrast
+        fillPaint.color = Color.argb(115, 2, 6, 23)
+        canvas.drawCircle(cx, cy + 1.5f * d, rad + 1.5f * d, fillPaint)
+
+        // Colored circular badge + white rim
+        fillPaint.color = badgeColor
+        canvas.drawCircle(cx, cy, rad, fillPaint)
+        strokePaint.color = Color.WHITE
+        strokePaint.strokeWidth = 2.1f * d
+        canvas.drawCircle(cx, cy, rad, strokePaint)
+
+        // Side mirrors (left & right)
+        fillPaint.color = Color.rgb(226, 232, 240)
+        reuseRect.set(cx - 9.0f * d, cy - 3.6f * d, cx - 7.1f * d, cy - 0.6f * d)
+        canvas.drawRoundRect(reuseRect, 0.8f * d, 0.8f * d, fillPaint)
+        reuseRect.set(cx + 7.1f * d, cy - 3.6f * d, cx + 9.0f * d, cy - 0.6f * d)
+        canvas.drawRoundRect(reuseRect, 0.8f * d, 0.8f * d, fillPaint)
+
+        // Tires below bumper
+        fillPaint.color = Color.rgb(15, 23, 42)
+        reuseRect.set(cx - 6.0f * d, cy + 5.2f * d, cx - 3.2f * d, cy + 8.3f * d)
+        canvas.drawRoundRect(reuseRect, 1.0f * d, 1.0f * d, fillPaint)
+        reuseRect.set(cx + 3.2f * d, cy + 5.2f * d, cx + 6.0f * d, cy + 8.3f * d)
+        canvas.drawRoundRect(reuseRect, 1.0f * d, 1.0f * d, fillPaint)
+
+        // Main white bus body
+        fillPaint.color = Color.WHITE
+        reuseRect.set(cx - 7.2f * d, cy - 7.6f * d, cx + 7.2f * d, cy + 6.2f * d)
+        canvas.drawRoundRect(reuseRect, 2.5f * d, 2.5f * d, fillPaint)
+
+        // Top route LED strip
+        fillPaint.color = Color.rgb(15, 23, 42)
+        reuseRect.set(cx - 4.0f * d, cy - 6.4f * d, cx + 4.0f * d, cy - 4.9f * d)
+        canvas.drawRoundRect(reuseRect, 0.7f * d, 0.7f * d, fillPaint)
+
+        // Panoramic tinted windshield
+        fillPaint.color = Color.rgb(15, 23, 42)
+        reuseRect.set(cx - 5.8f * d, cy - 4.1f * d, cx + 5.8f * d, cy + 1.2f * d)
+        canvas.drawRoundRect(reuseRect, 1.2f * d, 1.2f * d, fillPaint)
+
+        // Subtle glass reflection diagonal glint on windshield
+        strokePaint.color = Color.argb(135, 125, 211, 252)
+        strokePaint.strokeWidth = 1.1f * d
+        canvas.drawLine(cx - 4.2f * d, cy + 0.3f * d, cx - 1.4f * d, cy - 3.3f * d, strokePaint)
+        canvas.drawLine(cx - 1.8f * d, cy + 0.3f * d, cx + 0.3f * d, cy - 2.4f * d, strokePaint)
+
+        // Glowing warm-yellow headlights
+        fillPaint.color = Color.rgb(253, 224, 71)
+        canvas.drawCircle(cx - 4.3f * d, cy + 3.6f * d, 1.35f * d, fillPaint)
+        canvas.drawCircle(cx + 4.3f * d, cy + 3.6f * d, 1.35f * d, fillPaint)
+
+        // Front grille bar between headlights
+        fillPaint.color = Color.rgb(148, 163, 184)
+        reuseRect.set(cx - 2.1f * d, cy + 3.0f * d, cx + 2.1f * d, cy + 4.2f * d)
+        canvas.drawRoundRect(reuseRect, 0.5f * d, 0.5f * d, fillPaint)
     }
 
     private fun drawPolyline(canvas: Canvas, proj: org.osmdroid.views.Projection, pts: List<Pair<Double, Double>>, paint: Paint) {
@@ -322,6 +566,25 @@ private class RadarCanvasOverlay(
             if (idx == 0) reusePath.moveTo(reusePt.x.toFloat(), reusePt.y.toFloat())
             else reusePath.lineTo(reusePt.x.toFloat(), reusePt.y.toFloat())
         }
+        canvas.drawPath(reusePath, paint)
+    }
+
+    private fun drawPolylineWithTail(
+        canvas: Canvas,
+        proj: org.osmdroid.views.Projection,
+        pts: List<Pair<Double, Double>>,
+        liveX: Float,
+        liveY: Float,
+        paint: Paint,
+    ) {
+        if (pts.isEmpty()) return
+        reusePath.reset()
+        pts.forEachIndexed { idx, (la, lo) ->
+            proj.toPixels(GeoPoint(la, lo), reusePt)
+            if (idx == 0) reusePath.moveTo(reusePt.x.toFloat(), reusePt.y.toFloat())
+            else reusePath.lineTo(reusePt.x.toFloat(), reusePt.y.toFloat())
+        }
+        reusePath.lineTo(liveX, liveY)
         canvas.drawPath(reusePath, paint)
     }
 
@@ -342,9 +605,8 @@ private class RadarCanvasOverlay(
         canvas.save()
         canvas.translate(x, y)
         canvas.rotate(headingDeg)
-        val s = density * 1.15f
+        val s = density * 1.18f
         reusePath.reset()
-        // Crisp aircraft silhouette pointing North (0 deg)
         reusePath.moveTo(0f, -11f * s)
         reusePath.lineTo(2.2f * s, -4f * s)
         reusePath.lineTo(11f * s, 2f * s)
@@ -386,12 +648,12 @@ private class RadarCanvasOverlay(
         val padH = 5.5f * density
         val padV = 3f * density
         val halfH = (spSize * density) * 0.55f + padV
-        val rect = RectF(cx - w / 2f - padH, cy - halfH, cx + w / 2f + padH, cy + halfH)
+        reuseRect.set(cx - w / 2f - padH, cy - halfH, cx + w / 2f + padH, cy + halfH)
         fillPaint.color = bgColor
-        canvas.drawRoundRect(rect, halfH, halfH, fillPaint)
+        canvas.drawRoundRect(reuseRect, halfH, halfH, fillPaint)
         strokePaint.color = borderColor
         strokePaint.strokeWidth = 1.3f * density
-        canvas.drawRoundRect(rect, halfH, halfH, strokePaint)
+        canvas.drawRoundRect(reuseRect, halfH, halfH, strokePaint)
         textPaint.color = textColor
         canvas.drawText(text, cx, cy + (spSize * density) * 0.34f, textPaint)
     }
@@ -404,7 +666,6 @@ private class RadarCanvasOverlay(
             onHomePicked(gp.latitude, gp.longitude)
             return true
         }
-        // Check planes first (usually on top), then buses
         flightHitAreas.asReversed().firstOrNull { it.first.contains(x, y) }?.let {
             onFlightTapped(it.second)
             return true
@@ -434,6 +695,20 @@ fun RadarMapView(
     var lastAppliedStyle by remember { mutableStateOf<MapTileStyle?>(null) }
     var lastAppliedCommand by remember { mutableStateOf<MapCameraCommand?>(null) }
     var overlayRef by remember { mutableStateOf<RadarCanvasOverlay?>(null) }
+    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+
+    // 60 FPS VSync animation loop: smoothly interpolates buses & airplanes every frame while Map tab is visible!
+    LaunchedEffect(overlayRef, mapViewRef) {
+        val ov = overlayRef ?: return@LaunchedEffect
+        val mv = mapViewRef ?: return@LaunchedEffect
+        while (isActive) {
+            withFrameNanos { frameNs ->
+                if (ov.stepAnimation(frameNs)) {
+                    mv.postInvalidateOnAnimation()
+                }
+            }
+        }
+    }
 
     AndroidView(
         modifier = modifier,
@@ -456,7 +731,7 @@ fun RadarMapView(
                 controller.setZoom(15.5)
                 controller.setCenter(GeoPoint(snapshot.config.homeLat, snapshot.config.homeLon))
                 overlays.add(ov)
-            }
+            }.also { mapViewRef = it }
         },
         update = { mapView ->
             if (lastAppliedStyle != snapshot.config.mapStyle) {
@@ -465,7 +740,7 @@ fun RadarMapView(
             }
 
             overlayRef?.let { ov ->
-                ov.snapshot = snapshot
+                ov.syncTargets(snapshot)
                 ov.pinUnlocked = pinUnlocked
                 ov.onBusTapped = { latestOnBus(it) }
                 ov.onFlightTapped = { latestOnFlight(it) }

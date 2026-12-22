@@ -71,13 +71,13 @@ class RadarCoordinator(context: Context) {
             }
         }
 
-        // 2) ADS-B flight poll loop (adsb.lol 10s + OpenSky adaptive)
+        // 2) ADS-B flight poll loop (adsb.lol 3.5s + OpenSky adaptive)
         scope.launch(Dispatchers.IO) {
             flightEngine.pollIfDue(force = true)
             recomputeAndEmit()
             while (isActive) {
                 var slept = 0L
-                while (slept < 4000L && !forceFlightPoll && isActive) {
+                while (slept < 1500L && !forceFlightPoll && isActive) {
                     delay(250L)
                     slept += 250L
                 }

@@ -5,10 +5,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.text.SimpleDateFormat
 import java.util.*
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
+import kotlin.math.*
 
 private data class DirMeta(
     val code: String,
@@ -35,6 +32,7 @@ private data class VehicleMem(
     var rawBearing: Double?,
     var vGpsMs: Double,
     var prevVGpsMs: Double,
+    var vSmoothMs: Double,
     var vRealMs: Double?,
     var vTs: Long,
     var onCorridor: Boolean,
@@ -49,6 +47,13 @@ private data class VehicleMem(
     var lastCountedTs: Double,
     var passedRecentlyTs: Double,
     var lastSeenLocal: Double,
+    // Anti-rubber-band continuous kinematic display state
+    var dispS: Double? = null,
+    var dispLat: Double = rawLat,
+    var dispLon: Double = rawLon,
+    var dispBearing: Double? = bearing,
+    var lastStepLocal: Double = lastSeenLocal,
+    var inAlertState: Boolean = false,
 )
 
 class BusRadarEngine(
@@ -187,7 +192,7 @@ class BusRadarEngine(
         val reqBuilder = Request.Builder()
             .url(url)
             .header("Cache-Control", "no-cache")
-            .header("User-Agent", "RadarRioAndroid/1.0")
+            .header("User-Agent", "RadarRioAndroid/1.2")
         val etagSnap = synchronized(lock) { lastEtag }
         if (!force && !etagSnap.isNullOrBlank()) {
             reqBuilder.header("If-None-Match", etagSnap)
@@ -245,6 +250,24 @@ class BusRadarEngine(
                         val did = inferDirectionId(v.directionId, lat, lon, bearing)
 
                         seenIds.add(vid)
+                        val existing = vehiclesMem[vid]
+
+                        // Strict monotonic GPS guard: ignore stale/out-of-order delayed packets!
+                        if (existing != null && vTs < existing.vTs) {
+                            existing.lastSeenLocal = nowLocal
+                            continue
+                        }
+
+                        // Reject impossible GPS teleport spikes (> 42 m/s = 151 km/h for a city bus)
+                        if (existing != null && vTs > existing.vTs) {
+                            val dtCheck = (vTs - existing.vTs).toDouble()
+                            val jumpM = GeoMath.distMeters(existing.rawLat, existing.rawLon, lat, lon)
+                            if (jumpM > 900.0 && (jumpM / dtCheck) > 42.0) {
+                                existing.lastSeenLocal = nowLocal
+                                continue
+                            }
+                        }
+
                         val havRaw = GeoMath.distMeters(homeLat, homeLon, lat, lon)
 
                         var onCorridor = false
@@ -257,8 +280,10 @@ class BusRadarEngine(
 
                         if (usaCorredor371 && (did == 0 || did == 1) && corridor.hasHomeOnCorridor(did)) {
                             val proj = corridor.project(did, lat, lon)
-                            val brgOk = (bearing == null || vGpsMs < 1.5 || GeoMath.angleDiff(bearing, proj.bearing) <= 85.0)
-                            if (proj.perpM <= 90.0 && brgOk) {
+                            // Hysteresis on corridor lock: enter <= 90m, stay locked up to 135m
+                            val maxPerp = if (existing?.onCorridor == true && existing.directionId == did) 135.0 else 90.0
+                            val brgOk = (bearing == null || vGpsMs < 1.5 || GeoMath.angleDiff(bearing, proj.bearing) <= 95.0)
+                            if (proj.perpM <= maxPerp && brgOk) {
                                 onCorridor = true
                                 rawS = proj.s
                                 val hs = corridor.getHomeS(did) ?: 0.0
@@ -270,8 +295,7 @@ class BusRadarEngine(
                             }
                         }
 
-                        val mem = vehiclesMem[vid]
-                        if (mem == null) {
+                        if (existing == null) {
                             var fallbackTrend = if (vGpsMs < 0.8) "PARADO" else "ESTAVEL"
                             if (!onCorridor && bearing != null && vGpsMs >= 1.5) {
                                 val brgHome = GeoMath.calcBearing(lat, lon, homeLat, homeLon)
@@ -292,6 +316,7 @@ class BusRadarEngine(
                                 rawBearing = bearing,
                                 vGpsMs = vGpsMs,
                                 prevVGpsMs = vGpsMs,
+                                vSmoothMs = vGpsMs,
                                 vRealMs = null,
                                 vTs = vTs,
                                 onCorridor = onCorridor,
@@ -307,10 +332,22 @@ class BusRadarEngine(
                                 lastCountedTs = 0.0,
                                 passedRecentlyTs = 0.0,
                                 lastSeenLocal = nowLocal,
+                                dispS = rawS,
+                                dispLat = snapLat,
+                                dispLon = snapLon,
+                                dispBearing = roadBrg,
+                                lastStepLocal = nowLocal,
+                                inAlertState = false,
                             )
                         } else {
+                            val mem = existing
                             val sameDir = (mem.directionId == did)
                             val dtGps = vTs - mem.vTs
+
+                            // Smooth speed changes so stopping at a traffic light doesn't cause a sudden rubber-band collapse
+                            if (dtGps > 0) {
+                                mem.vSmoothMs = 0.45 * mem.vSmoothMs + 0.55 * vGpsMs
+                            }
 
                             if (dtGps in 5..120) {
                                 if (onCorridor && mem.onCorridor && sameDir && mem.rawS != null && rawS != null) {
@@ -364,34 +401,41 @@ class BusRadarEngine(
                                 }
                             }
 
-                            mem.linha = linha
-                            mem.prefixo = prefixo
-                            mem.directionId = did
-                            mem.prevVGpsMs = mem.vGpsMs
-                            mem.vGpsMs = vGpsMs
-                            mem.prevRawSignedM = mem.rawSignedM
-                            mem.rawLat = lat
-                            mem.rawLon = lon
-                            mem.snapLat = snapLat
-                            mem.snapLon = snapLon
-                            mem.bearing = roadBrg ?: mem.bearing
-                            mem.rawBearing = bearing
-                            mem.vTs = vTs
-                            mem.onCorridor = onCorridor
-                            mem.rawS = rawS
-                            mem.rawSignedM = rawSignedM
-                            mem.perpM = perpM
-                            mem.rawHavM = havRaw
-                            mem.minHavM = if (havRaw < 900.0) min(mem.minHavM, havRaw) else havRaw
-                            mem.lastSeenLocal = nowLocal
+                            // Only overwrite raw telemetry if this fix is actually newer (or first corridor lock)
+                            if (dtGps > 0 || (onCorridor && !mem.onCorridor)) {
+                                mem.linha = linha
+                                mem.prefixo = prefixo
+                                mem.directionId = did
+                                mem.prevVGpsMs = mem.vGpsMs
+                                mem.vGpsMs = vGpsMs
+                                mem.prevRawSignedM = mem.rawSignedM
+                                mem.rawLat = lat
+                                mem.rawLon = lon
+                                mem.snapLat = snapLat
+                                mem.snapLon = snapLon
+                                mem.bearing = roadBrg ?: mem.bearing
+                                mem.rawBearing = bearing
+                                mem.vTs = vTs
+                                mem.onCorridor = onCorridor
+                                mem.rawS = rawS
+                                mem.rawSignedM = rawSignedM
+                                mem.perpM = perpM
+                                mem.rawHavM = havRaw
+                                mem.minHavM = if (havRaw < 900.0) min(mem.minHavM, havRaw) else havRaw
 
-                            if (onCorridor && rawSignedM != null && rawSignedM in -passagemM..30.0) {
-                                mem.enteredZone = true
+                                if (onCorridor && rawSignedM != null && rawSignedM in -passagemM..30.0) {
+                                    mem.enteredZone = true
+                                }
+                                if (!sameDir) {
+                                    mem.vRealMs = null
+                                    mem.enteredZone = false
+                                    mem.dispS = rawS
+                                    mem.dispLat = snapLat
+                                    mem.dispLon = snapLon
+                                    mem.inAlertState = false
+                                }
                             }
-                            if (!sameDir) {
-                                mem.vRealMs = null
-                                mem.enteredZone = false
-                            }
+                            mem.lastSeenLocal = nowLocal
                         }
                     }
 
@@ -421,8 +465,11 @@ class BusRadarEngine(
     }
 
     private fun computeEffectiveSpeedMs(mem: VehicleMem): Double {
+        // Blend smoothed GPS speed with real average corridor speed so red-light pauses stay smooth
         val vGps = mem.vGpsMs
-        if (vGps < 0.8) return 0.0
+        val vBase = if (vGps < 0.8) mem.vSmoothMs * 0.25 else (0.65 * vGps + 0.35 * mem.vSmoothMs)
+        if (vBase < 0.6) return 0.0
+
         val vReal = mem.vRealMs
         val rawSigned = mem.rawSignedM
         val emDescidaViaduto = (
@@ -433,12 +480,12 @@ class BusRadarEngine(
             )
         if (vReal != null && vReal >= 0.5) {
             return if (emDescidaViaduto) {
-                min(20.0, 0.70 * vGps + 0.30 * max(vReal, vGps * 0.85))
+                min(19.0, 0.65 * vBase + 0.35 * max(vReal, vBase * 0.85))
             } else {
-                min(19.0, 0.55 * vGps + 0.45 * vReal)
+                min(18.0, 0.50 * vBase + 0.50 * vReal)
             }
         }
-        return min(20.0, vGps)
+        return min(18.0, vBase)
     }
 
     fun recompute1Hz(): List<BusVehicle> {
@@ -463,17 +510,23 @@ class BusRadarEngine(
             val result = ArrayList<BusVehicle>(vehiclesMem.size)
 
             for ((vid, mem) in vehiclesMem) {
+                val dtStep = (nowLocal - mem.lastStepLocal).coerceIn(0.1, 3.0)
+                mem.lastStepLocal = nowLocal
+
                 val ageS = (srvNow - mem.vTs).coerceIn(0.0, 95.0)
                 val vEffMs = computeEffectiveSpeedMs(mem)
                 val vGpsKmh = (mem.vGpsMs * 3.6).roundToInt()
                 val vRealKmh = mem.vRealMs?.let { (it * 3.6).roundToInt() } ?: vGpsKmh
 
-                val effDt = if (ageS <= 32.0) {
-                    ageS * compFator
+                // Asymptotically damped lag compensation: linear up to 16s, saturates smoothly (~28s max)
+                // Prevents projecting 400m+ into the future when a bus stops at a red light!
+                val dampedAge = if (ageS <= 16.0) {
+                    ageS
                 } else {
-                    (32.0 + (ageS - 32.0) * 0.65) * compFator
+                    16.0 + 12.0 * (1.0 - exp(-(ageS - 16.0) / 16.0))
                 }
-                val advanceM = if (vEffMs > 0.0) min(vEffMs * effDt, 680.0) else 0.0
+                val effDt = dampedAge * compFator
+                val advanceM = if (vEffMs > 0.0) min(vEffMs * effDt, 340.0) else 0.0
 
                 val did = mem.directionId
                 val dmeta = DIR_META[did] ?: DirMeta("DESCONHECIDO", "Indefinido", "Indef.", "")
@@ -490,7 +543,28 @@ class BusRadarEngine(
 
                 if (mem.onCorridor && (did == 0 || did == 1) && mem.rawS != null && corridor.hasHomeOnCorridor(did)) {
                     val maxS = corridor.totalLength(did)
-                    val estS = (mem.rawS!! + advanceM).coerceIn(0.0, maxS)
+                    val targetS = (mem.rawS!! + advanceM).coerceIn(0.0, maxS)
+
+                    // Continuous Anti-Rubber-Band Kinematic Smoother along corridor s!
+                    val prevDispS = mem.dispS
+                    val estS = if (prevDispS == null || abs(targetS - prevDispS) > 700.0) {
+                        targetS
+                    } else {
+                        val diff = targetS - prevDispS
+                        when {
+                            // Normal forward progress: glide smoothly toward targetS
+                            diff >= 0.0 -> {
+                                val step = min(diff, max(vEffMs * dtStep * 1.35, min(diff * 0.45, 22.0 * dtStep)))
+                                (prevDispS + step).coerceIn(0.0, maxS)
+                            }
+                            // Small overshoot (bus slowed/stopped at traffic light): HOLD steady instead of snapping backwards!
+                            diff > -165.0 -> prevDispS
+                            // Genuine large discrepancy (>165m behind): gently ease back without teleporting
+                            else -> (prevDispS - min(abs(diff) * 0.25, 14.0 * dtStep)).coerceIn(0.0, maxS)
+                        }
+                    }
+                    mem.dispS = estS
+
                     val hs = corridor.getHomeS(did) ?: 0.0
                     estSignedM = estS - hs
                     rawSignedM = mem.rawSignedM
@@ -498,6 +572,9 @@ class BusRadarEngine(
                     estLat = la
                     estLon = lo
                     estBrg = brg
+                    mem.dispLat = estLat
+                    mem.dispLon = estLon
+                    mem.dispBearing = estBrg
                     distM = abs(estSignedM)
 
                     val podeContar = (nowLocal - mem.lastCountedTs) > 600.0
@@ -525,15 +602,34 @@ class BusRadarEngine(
                     val velEtaKmh = if (vEffMs > 0) max(vEffMs * 3.6, 18.0) else 18.0
                     etaMin = if (estSignedM < 0) max(1, ((distM / 1000.0) / velEtaKmh * 60.0).roundToInt()) else 0
                 } else {
-                    estBrg = mem.bearing
-                    if (estBrg != null && advanceM > 0) {
-                        val (la, lo) = GeoMath.advanceCoord(mem.rawLat, mem.rawLon, estBrg, min(advanceM, 300.0))
-                        estLat = la
-                        estLon = lo
+                    val targetBrg = mem.bearing
+                    val (targetLat, targetLon) = if (targetBrg != null && advanceM > 0) {
+                        GeoMath.advanceCoord(mem.rawLat, mem.rawLon, targetBrg, min(advanceM, 240.0))
                     } else {
-                        estLat = mem.rawLat
-                        estLon = mem.rawLon
+                        mem.rawLat to mem.rawLon
                     }
+
+                    // Smooth off-corridor kinematic filter (no sudden snaps or backwards pops)
+                    val gapM = GeoMath.distMeters(mem.dispLat, mem.dispLon, targetLat, targetLon)
+                    if (gapM > 800.0) {
+                        mem.dispLat = targetLat
+                        mem.dispLon = targetLon
+                    } else if (gapM > 2.0) {
+                        val toTargetBrg = GeoMath.calcBearing(mem.dispLat, mem.dispLon, targetLat, targetLon)
+                        val isBackwards = targetBrg != null && GeoMath.angleDiff(toTargetBrg, targetBrg) > 120.0
+                        if (isBackwards && gapM < 130.0) {
+                            // Hold position gently while real GPS catches up
+                        } else {
+                            val alpha = if (isBackwards) 0.18 else 0.42
+                            mem.dispLat += (targetLat - mem.dispLat) * alpha
+                            mem.dispLon += (targetLon - mem.dispLon) * alpha
+                        }
+                    }
+                    mem.dispBearing = targetBrg ?: mem.dispBearing
+                    estLat = mem.dispLat
+                    estLon = mem.dispLon
+                    estBrg = mem.dispBearing
+
                     distM = GeoMath.distMeters(homeLat, homeLon, estLat, estLon)
                     rawSignedM = null
                     estSignedM = null
@@ -565,11 +661,23 @@ class BusRadarEngine(
                     DirectionFilter.INDO_NS -> did == 1
                 }
 
-                val emAlerta = if (mem.onCorridor && estSignedM != null) {
-                    sentidoPermitido && !recemPassou && (estSignedM in -alertaM..25.0)
+                // Alert perimeter with 85m hysteresis so buses never flicker in/out of the boundary
+                val emAlerta = if (!sentidoPermitido || recemPassou) {
+                    false
+                } else if (mem.onCorridor && estSignedM != null) {
+                    if (mem.inAlertState) {
+                        estSignedM in -(alertaM + 85.0)..50.0
+                    } else {
+                        estSignedM in -alertaM..25.0
+                    }
                 } else {
-                    sentidoPermitido && !recemPassou && distM <= alertaM && (tendCode != "AFAST" || distM <= 80.0)
+                    if (mem.inAlertState) {
+                        distM <= (alertaM + 85.0) && (tendCode != "AFAST" || distM <= 110.0)
+                    } else {
+                        distM <= alertaM && (tendCode != "AFAST" || distM <= 80.0)
+                    }
                 }
+                mem.inAlertState = emAlerta
                 val urgente = emAlerta && distM <= urgenteM
 
                 result.add(
