@@ -10,7 +10,6 @@ import com.magnostico.radarrio.engine.GeoMath
 import kotlinx.coroutines.isActive
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
-import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
@@ -35,36 +34,58 @@ private class VisualTrackState(
     var moving: Boolean,
 )
 
-private fun tileSourceFor(style: MapTileStyle): OnlineTileSourceBase = when (style) {
-    MapTileStyle.CARTO_DARK -> XYTileSource(
-        "CartoDarkMatter", 0, 19, 256, ".png",
-        arrayOf(
-            "https://a.basemaps.cartocdn.com/dark_all/",
-            "https://b.basemaps.cartocdn.com/dark_all/",
-            "https://c.basemaps.cartocdn.com/dark_all/",
+// Native GPU Dark Radar filter over Google Streets tiles:
+// Invert + 180-deg hue rotation (keeps blue water & green parks natural) +
+// 45% saturation (reduces POI clutter) + deep AMOLED slate-navy radar contrast (#0B1120).
+private val DARK_RADAR_COLOR_FILTER = ColorMatrixColorFilter(
+    ColorMatrix(
+        floatArrayOf(
+            0.1480f, -1.0885f, -0.1095f, 0f, 269.75f,
+            -0.3400f, -0.6453f, -0.1147f, 0f, 289.50f,
+            -0.3771f, -1.2647f, 0.4218f, 0f, 333.10f,
+            0f, 0f, 0f, 1f, 0f,
         )
     )
-    MapTileStyle.GOOGLE_STREETS -> object : OnlineTileSourceBase(
-        "GoogleStreets", 0, 20, 256, "", arrayOf("https://mt1.google.com/vt/lyrs=m")
-    ) {
-        override fun getTileURLString(pMapTileIndex: Long): String {
-            val z = MapTileIndex.getZoom(pMapTileIndex)
-            val x = MapTileIndex.getX(pMapTileIndex)
-            val y = MapTileIndex.getY(pMapTileIndex)
-            return "https://mt1.google.com/vt/lyrs=m&x=$x&y=$y&z=$z"
-        }
+)
+
+private val GOOGLE_STREETS_TILE_SOURCE: OnlineTileSourceBase = object : OnlineTileSourceBase(
+    "GoogleStreets", 0, 20, 256, "", arrayOf("https://mt1.google.com/vt/lyrs=m")
+) {
+    override fun getTileURLString(pMapTileIndex: Long): String {
+        val z = MapTileIndex.getZoom(pMapTileIndex)
+        val x = MapTileIndex.getX(pMapTileIndex)
+        val y = MapTileIndex.getY(pMapTileIndex)
+        return "https://mt1.google.com/vt/lyrs=m&x=$x&y=$y&z=$z"
     }
-    MapTileStyle.GOOGLE_HYBRID -> object : OnlineTileSourceBase(
-        "GoogleHybrid", 0, 20, 256, "", arrayOf("https://mt1.google.com/vt/lyrs=y")
-    ) {
-        override fun getTileURLString(pMapTileIndex: Long): String {
-            val z = MapTileIndex.getZoom(pMapTileIndex)
-            val x = MapTileIndex.getX(pMapTileIndex)
-            val y = MapTileIndex.getY(pMapTileIndex)
-            return "https://mt1.google.com/vt/lyrs=y&x=$x&y=$y&z=$z"
-        }
+}
+
+private val GOOGLE_HYBRID_TILE_SOURCE: OnlineTileSourceBase = object : OnlineTileSourceBase(
+    "GoogleHybrid", 0, 20, 256, "", arrayOf("https://mt1.google.com/vt/lyrs=y")
+) {
+    override fun getTileURLString(pMapTileIndex: Long): String {
+        val z = MapTileIndex.getZoom(pMapTileIndex)
+        val x = MapTileIndex.getX(pMapTileIndex)
+        val y = MapTileIndex.getY(pMapTileIndex)
+        return "https://mt1.google.com/vt/lyrs=y&x=$x&y=$y&z=$z"
     }
+}
+
+private fun tileSourceFor(style: MapTileStyle): OnlineTileSourceBase = when (style) {
+    // CartoDB dark_all now requires a paid API key; reuse Google Streets with GPU Dark Radar filter
+    MapTileStyle.CARTO_DARK -> GOOGLE_STREETS_TILE_SOURCE
+    MapTileStyle.GOOGLE_STREETS -> GOOGLE_STREETS_TILE_SOURCE
+    MapTileStyle.GOOGLE_HYBRID -> GOOGLE_HYBRID_TILE_SOURCE
     MapTileStyle.OSM_STANDARD -> TileSourceFactory.MAPNIK
+}
+
+private fun applyMapStyle(mapView: MapView, style: MapTileStyle, forceTileSource: Boolean = false) {
+    val source = tileSourceFor(style)
+    if (forceTileSource || mapView.tileProvider.tileSource.name() != source.name()) {
+        mapView.setTileSource(source)
+    }
+    val filter = if (style == MapTileStyle.CARTO_DARK) DARK_RADAR_COLOR_FILTER else null
+    mapView.overlayManager.tilesOverlay.setColorFilter(filter)
+    mapView.invalidate()
 }
 
 private fun shortestAngleDelta(fromDeg: Double, toDeg: Double): Double =
@@ -735,7 +756,7 @@ fun RadarMapView(
                 overlayManager.tilesOverlay.loadingBackgroundColor = Color.rgb(11, 17, 32)
                 overlayManager.tilesOverlay.loadingLineColor = Color.rgb(30, 41, 59)
 
-                setTileSource(tileSourceFor(snapshot.config.mapStyle))
+                applyMapStyle(this, snapshot.config.mapStyle, forceTileSource = true)
                 lastAppliedStyle = snapshot.config.mapStyle
                 setMultiTouchControls(true)
                 isTilesScaledToDpi = true
@@ -751,7 +772,7 @@ fun RadarMapView(
         },
         update = { mapView ->
             if (lastAppliedStyle != snapshot.config.mapStyle) {
-                mapView.setTileSource(tileSourceFor(snapshot.config.mapStyle))
+                applyMapStyle(mapView, snapshot.config.mapStyle)
                 lastAppliedStyle = snapshot.config.mapStyle
             }
 
