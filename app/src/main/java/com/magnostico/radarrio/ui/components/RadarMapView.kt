@@ -681,6 +681,7 @@ private class RadarCanvasOverlay(
 @Composable
 fun RadarMapView(
     snapshot: RadarSnapshot,
+    isVisible: Boolean,
     pinUnlocked: Boolean,
     cameraCommand: MapCameraCommand?,
     onBusSelected: (BusVehicle) -> Unit,
@@ -691,14 +692,49 @@ fun RadarMapView(
     val latestOnBus by rememberUpdatedState(onBusSelected)
     val latestOnFlight by rememberUpdatedState(onFlightSelected)
     val latestOnHome by rememberUpdatedState(onHomePicked)
+    val latestIsVisible by rememberUpdatedState(isVisible)
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
     var lastAppliedStyle by remember { mutableStateOf<MapTileStyle?>(null) }
     var lastAppliedCommand by remember { mutableStateOf<MapCameraCommand?>(null) }
     var overlayRef by remember { mutableStateOf<RadarCanvasOverlay?>(null) }
     var mapViewRef by remember { mutableStateOf<MapView?>(null) }
 
-    // 60 FPS VSync animation loop: smoothly interpolates buses & airplanes every frame while Map tab is visible!
-    LaunchedEffect(overlayRef, mapViewRef) {
+    // Manage osmdroid MapView lifecycle cleanly (prevents SQLite tile lockups & memory leaks!)
+    DisposableEffect(lifecycleOwner, mapViewRef) {
+        val mv = mapViewRef
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> if (latestIsVisible) mv?.onResume()
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> mv?.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching { mv?.onPause() }
+            runCatching { mv?.onDetach() }
+        }
+    }
+
+    // Pause/resume MapView when switching between Mapa and other tabs
+    LaunchedEffect(isVisible, mapViewRef) {
+        val mv = mapViewRef ?: return@LaunchedEffect
+        if (isVisible) {
+            mv.visibility = android.view.View.VISIBLE
+            mv.onResume()
+            mv.invalidate()
+        } else {
+            mv.controller.stopAnimation(false)
+            mv.onPause()
+            mv.visibility = android.view.View.INVISIBLE
+        }
+    }
+
+    // 60 FPS VSync animation loop: runs ONLY while Map tab is actively visible
+    LaunchedEffect(isVisible, overlayRef, mapViewRef) {
+        if (!isVisible) return@LaunchedEffect
         val ov = overlayRef ?: return@LaunchedEffect
         val mv = mapViewRef ?: return@LaunchedEffect
         while (isActive) {
@@ -747,49 +783,56 @@ fun RadarMapView(
                 ov.onHomePicked = { la, lo -> latestOnHome(la, lo) }
             }
 
-            if (cameraCommand != null && cameraCommand != lastAppliedCommand) {
-                lastAppliedCommand = cameraCommand
-                when (cameraCommand) {
-                    is MapCameraCommand.CenterZoom -> {
-                        mapView.controller.animateTo(
-                            GeoPoint(cameraCommand.lat, cameraCommand.lon),
-                            cameraCommand.zoom,
-                            450L,
-                        )
-                    }
-                    is MapCameraCommand.FitAirAlertCircle -> {
-                        val rMeters = cameraCommand.radiusM.coerceAtLeast(1500).toDouble()
-                        val dLat = (rMeters / 111320.0) * 1.15
-                        val dLon = (rMeters / (111320.0 * max(0.2, cos(Math.toRadians(cameraCommand.lat))))) * 1.15
-                        val box = org.osmdroid.util.BoundingBox(
-                            cameraCommand.lat + dLat,
-                            cameraCommand.lon + dLon,
-                            cameraCommand.lat - dLat,
-                            cameraCommand.lon - dLon,
-                        )
-                        mapView.zoomToBoundingBox(box, true, 48, 12.2, 450L)
-                    }
-                    is MapCameraCommand.FitActiveTargets -> {
-                        val mode = snapshot.config.modoOled
-                        val pts = mutableListOf(GeoPoint(snapshot.config.homeLat, snapshot.config.homeLon))
-                        if (mode != OledMode.SO_AVIOES) {
-                            snapshot.buses.forEach { pts.add(GeoPoint(it.lat, it.lon)) }
+            if (isVisible && cameraCommand != null && cameraCommand != lastAppliedCommand) {
+                val cmd = cameraCommand
+                lastAppliedCommand = cmd
+                mapView.post {
+                    if (mapView.width <= 0 || mapView.height <= 0) return@post
+                    mapView.controller.stopAnimation(false)
+                    when (cmd) {
+                        is MapCameraCommand.CenterZoom -> {
+                            mapView.controller.animateTo(
+                                GeoPoint(cmd.lat, cmd.lon),
+                                cmd.zoom,
+                                350L,
+                            )
                         }
-                        if (mode != OledMode.SO_ONIBUS) {
-                            snapshot.flights.forEach { pts.add(GeoPoint(it.lat, it.lon)) }
+                        is MapCameraCommand.FitAirAlertCircle -> {
+                            val rMeters = cmd.radiusM.coerceAtLeast(1500).toDouble()
+                            val dLat = (rMeters / 111320.0) * 1.15
+                            val dLon = (rMeters / (111320.0 * max(0.2, cos(Math.toRadians(cmd.lat))))) * 1.15
+                            val box = org.osmdroid.util.BoundingBox(
+                                cmd.lat + dLat,
+                                cmd.lon + dLon,
+                                cmd.lat - dLat,
+                                cmd.lon - dLon,
+                            )
+                            mapView.zoomToBoundingBox(box, true, 48, 12.2, 350L)
                         }
-                        if (pts.size >= 2) {
-                            val box = org.osmdroid.util.BoundingBox.fromGeoPoints(pts)
-                            val maxZ = if (mode == OledMode.SO_AVIOES) 12.0 else 15.0
-                            mapView.zoomToBoundingBox(box.increaseByScale(1.2f), true, 60, maxZ, 450L)
-                        } else {
-                            mapView.controller.animateTo(pts.first(), if (mode == OledMode.SO_AVIOES) 10.5 else 15.0, 450L)
+                        is MapCameraCommand.FitActiveTargets -> {
+                            val mode = snapshot.config.modoOled
+                            val pts = mutableListOf(GeoPoint(snapshot.config.homeLat, snapshot.config.homeLon))
+                            if (mode != OledMode.SO_AVIOES) {
+                                snapshot.buses.forEach { pts.add(GeoPoint(it.lat, it.lon)) }
+                            }
+                            if (mode != OledMode.SO_ONIBUS) {
+                                snapshot.flights.forEach { pts.add(GeoPoint(it.lat, it.lon)) }
+                            }
+                            if (pts.size >= 2) {
+                                val box = org.osmdroid.util.BoundingBox.fromGeoPoints(pts)
+                                val maxZ = if (mode == OledMode.SO_AVIOES) 12.0 else 15.0
+                                mapView.zoomToBoundingBox(box.increaseByScale(1.2f), true, 60, maxZ, 350L)
+                            } else {
+                                mapView.controller.animateTo(pts.first(), if (mode == OledMode.SO_AVIOES) 10.5 else 15.0, 350L)
+                            }
                         }
                     }
                 }
             }
 
-            mapView.invalidate()
+            if (isVisible) {
+                mapView.invalidate()
+            }
         },
     )
 }

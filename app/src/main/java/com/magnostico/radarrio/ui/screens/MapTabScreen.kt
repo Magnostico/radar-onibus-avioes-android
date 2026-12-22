@@ -30,6 +30,7 @@ import com.magnostico.radarrio.ui.theme.RadarColors
 @Composable
 fun MapTabScreen(
     snapshot: RadarSnapshot,
+    isVisible: Boolean,
     cameraCommand: MapCameraCommand?,
     onIssueCamera: (MapCameraCommand) -> Unit,
     onRequestGpsHome: () -> Unit,
@@ -42,9 +43,16 @@ fun MapTabScreen(
     var selectedFlight by remember { mutableStateOf<FlightItem?>(null) }
     var showLayerMenu by remember { mutableStateOf(false) }
 
+    LaunchedEffect(isVisible) {
+        if (!isVisible) {
+            showLayerMenu = false
+            pinUnlocked = false
+        }
+    }
+
     // Keep selected sheet items updated live at 1 Hz
-    val liveBus = selectedBus?.let { sel -> snapshot.buses.firstOrNull { it.id == sel.id } ?: sel }
-    val liveFlight = selectedFlight?.let { sel -> snapshot.flights.firstOrNull { it.icao24 == sel.icao24 } ?: sel }
+    val liveBus = if (isVisible) selectedBus?.let { sel -> snapshot.buses.firstOrNull { it.id == sel.id } ?: sel } else null
+    val liveFlight = if (isVisible) selectedFlight?.let { sel -> snapshot.flights.firstOrNull { it.icao24 == sel.icao24 } ?: sel } else null
 
     val mode = snapshot.config.modoOled
     val showBus = mode != OledMode.SO_AVIOES
@@ -154,6 +162,7 @@ fun MapTabScreen(
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             RadarMapView(
                 snapshot = snapshot,
+                isVisible = isVisible,
                 pinUnlocked = pinUnlocked,
                 cameraCommand = cameraCommand,
                 onBusSelected = { selectedBus = it },

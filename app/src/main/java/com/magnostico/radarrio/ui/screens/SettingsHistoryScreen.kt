@@ -240,28 +240,32 @@ fun SettingsHistoryScreen(
 
             Spacer(Modifier.height(8.dp))
             SliderSetting(
-                label = "Raio Alerta Ônibus: ${cfg.alertaMetros} m (urgente: ${cfg.urgenteMetros} m)",
+                labelFor = { v ->
+                    val am = (v / 25f).roundToInt() * 25
+                    val um = (am * 0.42).roundToInt().coerceIn(60, 300)
+                    "Raio Alerta Ônibus: $am m (urgente: $um m)"
+                },
                 value = cfg.alertaMetros.toFloat(),
                 range = 150f..1500f,
-                onChange = { v -> onUpdateConfig { it.copy(alertaMetros = (v / 25f).roundToInt() * 25) } },
+                onCommit = { v -> onUpdateConfig { it.copy(alertaMetros = (v / 25f).roundToInt() * 25) } },
             )
             SliderSetting(
-                label = "Compensação Atraso GPS: ${cfg.compensacaoLag}%",
+                labelFor = { v -> "Compensação Atraso GPS: ${(v / 5f).roundToInt() * 5}%" },
                 value = cfg.compensacaoLag.toFloat(),
                 range = 0f..130f,
-                onChange = { v -> onUpdateConfig { it.copy(compensacaoLag = (v / 5f).roundToInt() * 5) } },
+                onCommit = { v -> onUpdateConfig { it.copy(compensacaoLag = (v / 5f).roundToInt() * 5) } },
             )
             SliderSetting(
-                label = "Raio Alerta Aviões: ${"%.1f".format(cfg.alertaAviaoM / 1000.0)} km (até 50 km)",
+                labelFor = { v -> "Raio Alerta Aviões: ${"%.1f".format(((v / 500f).roundToInt() * 500) / 1000.0)} km (até 50 km)" },
                 value = cfg.alertaAviaoM.toFloat(),
                 range = 1500f..50000f,
-                onChange = { v -> onUpdateConfig { it.copy(alertaAviaoM = (v / 500f).roundToInt() * 500) } },
+                onCommit = { v -> onUpdateConfig { it.copy(alertaAviaoM = (v / 500f).roundToInt() * 500) } },
             )
             SliderSetting(
-                label = "Altitude Máx Alerta Aviões: ${"%.1f".format(cfg.altMaxAlertaM / 1000.0)} km (até 15 km)",
+                labelFor = { v -> "Altitude Máx Alerta Aviões: ${"%.1f".format(((v / 500f).roundToInt() * 500) / 1000.0)} km (até 15 km)" },
                 value = cfg.altMaxAlertaM.toFloat(),
                 range = 1000f..15000f,
-                onChange = { v -> onUpdateConfig { it.copy(altMaxAlertaM = (v / 500f).roundToInt() * 500) } },
+                onCommit = { v -> onUpdateConfig { it.copy(altMaxAlertaM = (v / 500f).roundToInt() * 500) } },
             )
         }
 
@@ -313,16 +317,18 @@ private fun SectionBox(title: String, content: @Composable ColumnScope.() -> Uni
 
 @Composable
 private fun SliderSetting(
-    label: String,
+    labelFor: (Float) -> String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
-    onChange: (Float) -> Unit,
+    onCommit: (Float) -> Unit,
 ) {
+    var localVal by remember(value) { mutableFloatStateOf(value.coerceIn(range.start, range.endInclusive)) }
     Column(modifier = Modifier.padding(vertical = 3.dp)) {
-        Text(label, fontSize = 12.sp, color = RadarColors.Text, fontWeight = FontWeight.Medium)
+        Text(labelFor(localVal), fontSize = 12.sp, color = RadarColors.Text, fontWeight = FontWeight.Medium)
         Slider(
-            value = value.coerceIn(range.start, range.endInclusive),
-            onValueChange = onChange,
+            value = localVal,
+            onValueChange = { localVal = it },
+            onValueChangeFinished = { onCommit(localVal) },
             valueRange = range,
         )
     }

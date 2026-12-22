@@ -163,9 +163,10 @@ class FlightRadarEngine(
         if (item == null) {
             val now = nowS()
             if (cacheDirty && (now - lastCacheSave) > 8.0) {
-                synchronized(lock) {
-                    store.saveFlightCache(acCache, rtCache)
+                val (acSnap, rtSnap) = synchronized(lock) {
+                    acCache.toMap() to rtCache.toMap()
                 }
+                store.saveFlightCache(acSnap, rtSnap)
                 cacheDirty = false
                 lastCacheSave = now
             }

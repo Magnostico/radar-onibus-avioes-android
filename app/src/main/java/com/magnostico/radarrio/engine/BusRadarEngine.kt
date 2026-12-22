@@ -119,15 +119,17 @@ class BusRadarEngine(
     }
 
     fun resetCounter() {
-        synchronized(lock) {
-            state = PersistedBusState(todayStrLocked(), 0, emptyList())
+        val newState = synchronized(lock) {
+            val fresh = PersistedBusState(todayStrLocked(), 0, emptyList())
+            state = fresh
             lastPassFocusVid = null
             vehiclesMem.values.forEach {
                 it.lastCountedTs = 0.0
                 it.passedRecentlyTs = 0.0
             }
-            store.saveBusState(state)
+            fresh
         }
+        store.saveBusState(newState)
     }
 
     fun getPassStats(): Pair<Int, List<BusPassEvent>> = synchronized(lock) {

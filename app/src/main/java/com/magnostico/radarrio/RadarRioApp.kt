@@ -14,5 +14,9 @@ class RadarRioApp : Application() {
         tileCache.mkdirs()
         osmCfg.osmdroidBasePath = basePath
         osmCfg.osmdroidTileCache = tileCache
+        osmCfg.tileDownloadThreads = 4
+        osmCfg.tileFileSystemThreads = 4
+        osmCfg.tileDownloadMaxQueueSize = 24
+        osmCfg.tileFileSystemMaxQueueSize = 24
     }
 }

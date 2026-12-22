@@ -4,9 +4,12 @@ import android.content.Context
 import com.magnostico.radarrio.alerts.RadarAlertManager
 import com.magnostico.radarrio.data.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
@@ -22,14 +25,10 @@ class RadarCoordinator(context: Context) {
         .writeTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    private val corridor = CorridorMap().apply {
-        try {
-            val json = appContext.assets.open("rotas_371.json").bufferedReader().use { it.readText() }
-            loadFromJson(json)
-        } catch (_: Exception) {}
-    }
+    private val corridor = CorridorMap()
 
     @Volatile private var currentConfig: RadarConfig = store.loadConfig()
+    @Volatile private var cachedCorridorData: CorridorMapData = CorridorMapData()
     @Volatile private var testBusUntilMs: Long = 0L
     @Volatile private var testFlightUntilMs: Long = 0L
     @Volatile private var forceBusPoll = false
@@ -41,22 +40,55 @@ class RadarCoordinator(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var running = false
 
+    // Single conflated recompute signal so recomputeAndEmit NEVER runs on Main thread or concurrently
+    private val recomputeSignal = MutableSharedFlow<Unit>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    private val configSaveSignal = MutableSharedFlow<RadarConfig>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
     private val _snapshot = MutableStateFlow(RadarSnapshot(config = currentConfig))
     val snapshot: StateFlow<RadarSnapshot> = _snapshot.asStateFlow()
-
-    init {
-        corridor.setHome(currentConfig.homeLat, currentConfig.homeLon)
-        _snapshot.value = _snapshot.value.copy(corridor = corridor.exportForMap())
-    }
 
     fun start() {
         if (running) return
         running = true
 
+        // 0) Load corridor asset off the main thread
+        scope.launch(Dispatchers.IO) {
+            try {
+                val json = appContext.assets.open("rotas_371.json").bufferedReader().use { it.readText() }
+                corridor.loadFromJson(json)
+                val cfg = currentConfig
+                corridor.setHome(cfg.homeLat, cfg.homeLon)
+                cachedCorridorData = corridor.exportForMap()
+                requestRecompute()
+            } catch (_: Exception) {}
+        }
+
+        // 0b) Debounced background persistence for config changes (never blocks UI thread)
+        scope.launch(Dispatchers.IO) {
+            configSaveSignal.collect { cfgToSave ->
+                store.saveConfig(cfgToSave)
+            }
+        }
+
+        // 0c) Single serialized recompute consumer (eliminates all lock contention & out-of-order emissions)
+        scope.launch(Dispatchers.Default) {
+            recomputeSignal.collect {
+                recomputeAndEmit()
+            }
+        }
+
         // 1) Bus GTFS-RT poll loop (ETag every ~3s)
         scope.launch(Dispatchers.IO) {
             busEngine.fetchOnce(force = true)
-            recomputeAndEmit()
+            requestRecompute()
             while (isActive) {
                 val intervalMs = (currentConfig.intervaloPollS.coerceAtLeast(2) * 1000L)
                 var slept = 0L
@@ -67,14 +99,14 @@ class RadarCoordinator(context: Context) {
                 val force = forceBusPoll
                 forceBusPoll = false
                 busEngine.fetchOnce(force = force)
-                recomputeAndEmit()
+                requestRecompute()
             }
         }
 
         // 2) ADS-B flight poll loop (adsb.lol 3.5s + OpenSky adaptive)
         scope.launch(Dispatchers.IO) {
             flightEngine.pollIfDue(force = true)
-            recomputeAndEmit()
+            requestRecompute()
             while (isActive) {
                 var slept = 0L
                 while (slept < 1500L && !forceFlightPoll && isActive) {
@@ -84,7 +116,7 @@ class RadarCoordinator(context: Context) {
                 val force = forceFlightPoll
                 forceFlightPoll = false
                 flightEngine.pollIfDue(force = force)
-                recomputeAndEmit()
+                requestRecompute()
             }
         }
 
@@ -100,7 +132,7 @@ class RadarCoordinator(context: Context) {
         scope.launch(Dispatchers.Default) {
             while (isActive) {
                 delay(1000L)
-                recomputeAndEmit()
+                requestRecompute()
             }
         }
     }
@@ -111,11 +143,20 @@ class RadarCoordinator(context: Context) {
         alertManager.release()
     }
 
+    private fun requestRecompute() {
+        recomputeSignal.tryEmit(Unit)
+    }
+
     fun forceRefresh() {
         forceBusPoll = true
         forceFlightPoll = true
     }
 
+    /**
+     * 100% non-blocking on Main Thread:
+     * Immediately updates UI config state so tab/mode switches and sliders react in 0 ms,
+     * and dispatches persistence, corridor projection, and engine recomputation asynchronously.
+     */
     fun updateConfig(transform: (RadarConfig) -> RadarConfig) {
         val old = currentConfig
         val updatedRaw = transform(old)
@@ -129,43 +170,55 @@ class RadarCoordinator(context: Context) {
             altMaxAlertaM = updatedRaw.altMaxAlertaM.coerceIn(500, 15000),
         )
         currentConfig = updated
-        store.saveConfig(updated)
+
+        // Instant zero-lock UI update
+        _snapshot.update { it.copy(config = updated) }
+        configSaveSignal.tryEmit(updated)
 
         val homeChanged = kotlin.math.abs(old.homeLat - updated.homeLat) > 1e-6 ||
             kotlin.math.abs(old.homeLon - updated.homeLon) > 1e-6
         val filterChanged = old.modal != updated.modal || old.filtroLinha != updated.filtroLinha
 
-        if (homeChanged) {
-            corridor.setHome(updated.homeLat, updated.homeLon)
-        }
         if (homeChanged || filterChanged) {
-            busEngine.resetMemory()
-            forceBusPoll = true
-            forceFlightPoll = true
+            scope.launch(Dispatchers.Default) {
+                if (homeChanged) {
+                    corridor.setHome(updated.homeLat, updated.homeLon)
+                    cachedCorridorData = corridor.exportForMap()
+                }
+                busEngine.resetMemory()
+                forceBusPoll = true
+                forceFlightPoll = true
+                requestRecompute()
+            }
+        } else {
+            requestRecompute()
         }
-        recomputeAndEmit()
     }
 
     fun triggerTestBusAlert(seconds: Int = 5) {
         testFlightUntilMs = 0L
         testBusUntilMs = System.currentTimeMillis() + seconds * 1000L
-        recomputeAndEmit()
+        requestRecompute()
     }
 
     fun triggerTestFlightAlert(seconds: Int = 5) {
         testBusUntilMs = 0L
         testFlightUntilMs = System.currentTimeMillis() + seconds * 1000L
-        recomputeAndEmit()
+        requestRecompute()
     }
 
     fun resetBusCounter() {
-        busEngine.resetCounter()
-        recomputeAndEmit()
+        scope.launch(Dispatchers.IO) {
+            busEngine.resetCounter()
+            requestRecompute()
+        }
     }
 
     fun resetFlightCounter() {
-        flightEngine.resetCounter()
-        recomputeAndEmit()
+        scope.launch(Dispatchers.IO) {
+            flightEngine.resetCounter()
+            requestRecompute()
+        }
     }
 
     private fun recomputeAndEmit() {
@@ -183,8 +236,10 @@ class RadarCoordinator(context: Context) {
             alertManager.onAlertTick(oled.alertLevel, cfg.vibrarAlertas)
         }
 
+        // Read freshest config in case the user changed a toggle/mode while engines were computing
+        val latestCfg = currentConfig
         _snapshot.value = RadarSnapshot(
-            config = cfg,
+            config = latestCfg,
             busStatus = busEngine.lastStatus,
             flightStatus = flightEngine.lastStatus,
             buses = buses,
@@ -197,7 +252,7 @@ class RadarCoordinator(context: Context) {
             flightPassedToday = flightPassed,
             flightHistory = flightHist,
             oled = oled,
-            corridor = corridor.exportForMap(),
+            corridor = cachedCorridorData,
             isTestActive = nowMs < testBusUntilMs || nowMs < testFlightUntilMs,
         )
     }

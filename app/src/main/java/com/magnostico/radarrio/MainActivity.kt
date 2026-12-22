@@ -160,58 +160,68 @@ class MainActivity : ComponentActivity() {
                             .fillMaxSize()
                             .padding(innerPadding),
                     ) {
-                        when (currentTab) {
-                            0 -> MapTabScreen(
-                                snapshot = snapshot,
-                                cameraCommand = cameraCommand,
-                                onIssueCamera = { cameraCommand = it },
-                                onRequestGpsHome = {
-                                    pendingCameraCallback = { cameraCommand = it }
-                                    requestGpsHome()
-                                },
-                                onSetHomeCoords = { lat, lon, label ->
-                                    viewModel.updateConfig {
-                                        it.copy(homeLat = lat, homeLon = lon, homeLabel = label)
-                                    }
-                                    Toast.makeText(this@MainActivity, "Ponto de referência atualizado!", Toast.LENGTH_SHORT).show()
-                                },
-                                onChangeMapStyle = { style ->
-                                    viewModel.updateConfig { it.copy(mapStyle = style) }
-                                },
-                                onForceRefresh = { viewModel.forceRefresh() },
-                            )
-                            1 -> BusesTabScreen(
-                                snapshot = snapshot,
-                                onFocusBusOnMap = { bus ->
-                                    cameraCommand = MapCameraCommand.CenterZoom(bus.lat, bus.lon, 17.0)
-                                    currentTab = 0
-                                },
-                                onTestBus = { viewModel.triggerTestBus() },
-                                onTestFlight = { viewModel.triggerTestFlight() },
-                                onToggleMute = {
-                                    viewModel.updateConfig { it.copy(silenciarAlertas = !it.silenciarAlertas) }
-                                },
-                            )
-                            2 -> FlightsTabScreen(
-                                snapshot = snapshot,
-                                onFocusFlightOnMap = { fl ->
-                                    cameraCommand = MapCameraCommand.CenterZoom(fl.lat, fl.lon, 12.5)
-                                    currentTab = 0
-                                },
-                            )
-                            3 -> SettingsHistoryScreen(
-                                snapshot = snapshot,
-                                onUpdateConfig = { viewModel.updateConfig(it) },
-                                onRequestGpsHome = {
-                                    pendingCameraCallback = {
-                                        cameraCommand = it
-                                        currentTab = 0
-                                    }
-                                    requestGpsHome()
-                                },
-                                onResetBusCounter = { viewModel.resetBusCounter() },
-                                onResetFlightCounter = { viewModel.resetFlightCounter() },
-                            )
+                        // Keep the single MapView alive across tab switches (zero leaks, zero SQLite stalls, instant switching!)
+                        MapTabScreen(
+                            snapshot = snapshot,
+                            isVisible = currentTab == 0,
+                            cameraCommand = cameraCommand,
+                            onIssueCamera = { cameraCommand = it },
+                            onRequestGpsHome = {
+                                pendingCameraCallback = { cameraCommand = it }
+                                requestGpsHome()
+                            },
+                            onSetHomeCoords = { lat, lon, label ->
+                                viewModel.updateConfig {
+                                    it.copy(homeLat = lat, homeLon = lon, homeLabel = label)
+                                }
+                                Toast.makeText(this@MainActivity, "Ponto de referência atualizado!", Toast.LENGTH_SHORT).show()
+                            },
+                            onChangeMapStyle = { style ->
+                                viewModel.updateConfig { it.copy(mapStyle = style) }
+                            },
+                            onForceRefresh = { viewModel.forceRefresh() },
+                        )
+
+                        if (currentTab != 0) {
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = RadarColors.Bg,
+                            ) {
+                                when (currentTab) {
+                                    1 -> BusesTabScreen(
+                                        snapshot = snapshot,
+                                        onFocusBusOnMap = { bus ->
+                                            cameraCommand = MapCameraCommand.CenterZoom(bus.lat, bus.lon, 17.0)
+                                            currentTab = 0
+                                        },
+                                        onTestBus = { viewModel.triggerTestBus() },
+                                        onTestFlight = { viewModel.triggerTestFlight() },
+                                        onToggleMute = {
+                                            viewModel.updateConfig { it.copy(silenciarAlertas = !it.silenciarAlertas) }
+                                        },
+                                    )
+                                    2 -> FlightsTabScreen(
+                                        snapshot = snapshot,
+                                        onFocusFlightOnMap = { fl ->
+                                            cameraCommand = MapCameraCommand.CenterZoom(fl.lat, fl.lon, 12.5)
+                                            currentTab = 0
+                                        },
+                                    )
+                                    3 -> SettingsHistoryScreen(
+                                        snapshot = snapshot,
+                                        onUpdateConfig = { viewModel.updateConfig(it) },
+                                        onRequestGpsHome = {
+                                            pendingCameraCallback = {
+                                                cameraCommand = it
+                                                currentTab = 0
+                                            }
+                                            requestGpsHome()
+                                        },
+                                        onResetBusCounter = { viewModel.resetBusCounter() },
+                                        onResetFlightCounter = { viewModel.resetFlightCounter() },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
