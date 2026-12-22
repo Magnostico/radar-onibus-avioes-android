@@ -33,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.magnostico.radarrio.ui.components.MapCameraCommand
 import com.magnostico.radarrio.ui.screens.BusesTabScreen
@@ -184,7 +185,9 @@ class MainActivity : ComponentActivity() {
 
                         if (currentTab != 0) {
                             Surface(
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .zIndex(2f),
                                 color = RadarColors.Bg,
                             ) {
                                 when (currentTab) {

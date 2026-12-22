@@ -26,9 +26,11 @@ class CorridorMap {
     private val homeS = mutableMapOf<Int, Double>()
     private val homePt = mutableMapOf<Int, Pair<Double, Double>>()
 
+    @Volatile
     var loaded: Boolean = false
         private set
 
+    @Synchronized
     fun loadFromJson(jsonText: String) {
         try {
             val root = JSONObject(jsonText)

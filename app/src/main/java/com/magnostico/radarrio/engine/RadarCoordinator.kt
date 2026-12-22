@@ -59,6 +59,8 @@ class RadarCoordinator(context: Context) {
         if (running) return
         running = true
 
+        val corridorReady = CompletableDeferred<Unit>()
+
         // 0) Load corridor asset off the main thread
         scope.launch(Dispatchers.IO) {
             try {
@@ -68,7 +70,10 @@ class RadarCoordinator(context: Context) {
                 corridor.setHome(cfg.homeLat, cfg.homeLon)
                 cachedCorridorData = corridor.exportForMap()
                 requestRecompute()
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                corridorReady.complete(Unit)
+            }
         }
 
         // 0b) Debounced background persistence for config changes (never blocks UI thread)
@@ -87,6 +92,7 @@ class RadarCoordinator(context: Context) {
 
         // 1) Bus GTFS-RT poll loop (ETag every ~3s)
         scope.launch(Dispatchers.IO) {
+            corridorReady.await()
             busEngine.fetchOnce(force = true)
             requestRecompute()
             while (isActive) {
