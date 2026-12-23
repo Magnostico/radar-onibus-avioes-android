@@ -8,7 +8,7 @@ class RadarRioApp : Application() {
     override fun onCreate() {
         super.onCreate()
         val osmCfg = Configuration.getInstance()
-        osmCfg.userAgentValue = "RadarRioAndroid/2.0 (com.magnostico.radarrio)"
+        osmCfg.userAgentValue = "RadarRioAndroid/2.1 (com.magnostico.radarrio)"
 
         val basePath = File(cacheDir, "osmdroid")
         val legacyTiles = File(basePath, "tiles")

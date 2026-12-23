@@ -88,6 +88,14 @@ class RadarAlertManager(context: Context) {
         }
     }
 
+    fun onDroneAlert(silent: Boolean, vibrateEnabled: Boolean) {
+        if (silent) return
+        playTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+        if (vibrateEnabled) {
+            vibratePattern(longArrayOf(0, 100, 70, 100, 70, 160))
+        }
+    }
+
     fun release() {
         try {
             toneGenerator?.release()

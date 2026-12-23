@@ -13,7 +13,6 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,6 +32,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.magnostico.radarrio.data.DroneDetection
+import com.magnostico.radarrio.data.FlightItem
 import com.magnostico.radarrio.data.SkySnapshot
 import com.magnostico.radarrio.engine.GeoMath
 import com.magnostico.radarrio.engine.sky.Sgp4Propagator
@@ -43,40 +44,49 @@ import kotlinx.coroutines.delay
 import kotlin.math.*
 
 /**
- * Interactive "Aponte o Celular" sky viewfinder using Android hardware compass + inclinometer
- * (TYPE_ROTATION_VECTOR with accel+mag fallback) and true-north GeomagneticField declination,
- * plus an optional finger-drag manual pan mode for indoor preview.
+ * Unified "Aponte o Celular" sky viewfinder combining hardware compass + inclinometer
+ * (TYPE_ROTATION_VECTOR with accel+mag fallback) and GeomagneticField true-north declination.
+ *
+ * Displays with distinct icons & colors:
+ * - Moon & Planets (amber/gold discs)
+ * - Satellites / ISS (cyan diamonds)
+ * - Live ADS-B Airplanes (magenta jet triangles)
+ * - Live OpenDroneID Drones (emerald quadcopter icons + edge-of-screen arrows when out of FOV!)
+ * - Bright stars & classic constellations
  */
 @Composable
 fun SkyPointScreen(
     snapshot: SkySnapshot,
     trackedSatellites: List<Sgp4Propagator.TleRecord>,
+    flights: List<FlightItem> = emptyList(),
+    drones: List<DroneDetection> = emptyList(),
     initialTargetId: String? = null,
 ) {
     val context = LocalContext.current
     var useSensors by remember { mutableStateOf(true) }
     var sensorAvailable by remember { mutableStateOf(true) }
 
-    // Smoothed camera pointing direction (true geographic azimuth 0..360, elevation -90..+90)
     var lookAzDeg by remember { mutableDoubleStateOf(180.0) }
-    var lookAltDeg by remember { mutableDoubleStateOf(30.0) }
+    var lookAltDeg by remember { mutableDoubleStateOf(25.0) }
     var selectedTargetId by remember(initialTargetId) { mutableStateOf(initialTargetId) }
 
-    // Recompute sky dome every 2 seconds (moves satellites smoothly & keeps stars/planets live)
+    // 1 Hz refresh when drones/flights are active so sky markers track smoothly in real time
     var tickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
-            delay(2000L)
+            delay(1000L)
             tickMs = System.currentTimeMillis()
         }
     }
 
-    val dome = remember(tickMs, snapshot.observerLat, snapshot.observerLon, trackedSatellites) {
+    val dome = remember(tickMs, snapshot.observerLat, snapshot.observerLon, trackedSatellites, flights, drones) {
         StarCatalog.computeSkyDome(
             epochMs = tickMs,
             latDeg = snapshot.observerLat,
             lonDeg = snapshot.observerLon,
             satellites = trackedSatellites,
+            flights = flights,
+            drones = drones,
         )
     }
 
@@ -113,7 +123,6 @@ fun SkyPointScreen(
         }
         sensorAvailable = true
 
-        // Low-pass filtered 3D ENU unit vector (avoids 359° <-> 0° compass wrap glitches!)
         var smoothE = 0.0
         var smoothN = 1.0
         var smoothU = 0.3
@@ -125,7 +134,6 @@ fun SkyPointScreen(
         var hasMag = false
 
         fun updateFromRotationMatrix(r: FloatArray) {
-            // Back camera optical axis (-Z in device frame) mapped to world ENU:
             val east = -r[2].toDouble()
             val north = -r[5].toDouble()
             val up = -r[8].toDouble()
@@ -186,15 +194,16 @@ fun SkyPointScreen(
         }
     }
 
-    // Closest celestial object currently inside center reticle (~11 deg radius)
+    // Closest object currently inside center reticle (~12 deg radius), prioritizing Drones > Airplanes > Moon/Planets/Satellites
     val inCrosshair = remember(dome, lookAzDeg, lookAltDeg) {
         dome.targets
             .filter { it.altitudeDeg >= -2.0 }
             .map { t -> t to SkyEphemeris.angularSeparationDeg(lookAltDeg, lookAzDeg, t.altitudeDeg, t.azimuthDeg) }
-            .filter { it.second <= 11.0 }
+            .filter { it.second <= 12.0 }
             .minByOrNull { (t, sep) ->
-                // Slight priority to planets/Moon/ISS over faint constellation centroids
                 val bonus = when (t.kind) {
+                    StarCatalog.SkyPointKind.DRONE -> -4.0
+                    StarCatalog.SkyPointKind.AIRCRAFT -> -3.2
                     StarCatalog.SkyPointKind.MOON, StarCatalog.SkyPointKind.PLANET, StarCatalog.SkyPointKind.SATELLITE -> -2.5
                     StarCatalog.SkyPointKind.STAR -> -1.0
                     else -> 0.0
@@ -203,18 +212,19 @@ fun SkyPointScreen(
             }?.first
     }
 
-    // Curated target selector chips (Moon, bright visible planets, ISS/Tiangong/Hubble, bright stars, classic constellations)
+    // Quick-select targets: detected Drones first, then nearest Airplanes, then Moon/Planets/ISS/Constellations/Stars
     val quickTargets = remember(dome) {
-        val wanted = listOf(
+        val liveDrones = dome.targets.filter { it.kind == StarCatalog.SkyPointKind.DRONE }
+        val liveFlights = dome.targets.filter { it.kind == StarCatalog.SkyPointKind.AIRCRAFT }.take(4)
+        val wantedAstro = listOf(
             "moon", "planet_jupiter", "planet_venus", "planet_saturn", "planet_mars",
             "sat_25544", "sat_48274", "sat_20580",
             "const_CRU", "const_ORI", "const_SCO", "const_LEO", "const_GEM", "const_TAU",
             "star_sirius", "star_canopus", "star_rigil_kent",
         )
         val byId = dome.targets.associateBy { it.id }
-        val ordered = wanted.mapNotNull { byId[it] }
-        // Put above-horizon targets first so the user finds observable targets right away
-        ordered.sortedByDescending { it.altitudeDeg >= 0.0 }
+        val astroOrdered = wantedAstro.mapNotNull { byId[it] }.sortedByDescending { it.altitudeDeg >= 0.0 }
+        liveDrones + liveFlights + astroOrdered
     }
 
     val activeTarget = remember(selectedTargetId, dome) {
@@ -236,7 +246,7 @@ fun SkyPointScreen(
             .fillMaxSize()
             .background(RadarColors.Bg)
             .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         // Sensor vs Manual toggle + Compass readout
         Row(
@@ -275,6 +285,18 @@ fun SkyPointScreen(
             }
         }
 
+        // Distinct category legend (never confuse Moon/Planets vs ISS vs Airplanes vs Drones)
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("🟡 Astros", fontSize = 10.sp, color = Color(0xFFFDE68A), fontWeight = FontWeight.Bold)
+            Text("🔷 ISS/Sats", fontSize = 10.sp, color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold)
+            Text("🟣 Aviões (${dome.targets.count { it.kind == StarCatalog.SkyPointKind.AIRCRAFT }})", fontSize = 10.sp, color = Color(0xFFE879F9), fontWeight = FontWeight.Bold)
+            Text("🟢 Drones (${dome.targets.count { it.kind == StarCatalog.SkyPointKind.DRONE }})", fontSize = 10.sp, color = Color(0xFF10B981), fontWeight = FontWeight.Bold)
+        }
+
         // Target selector chips ("Guiar até...")
         Row(
             modifier = Modifier
@@ -308,6 +330,7 @@ fun SkyPointScreen(
             val gColor = when {
                 guidance.onTarget -> RadarColors.Green
                 activeTarget.altitudeDeg < 0.0 -> RadarColors.Red
+                activeTarget.kind == StarCatalog.SkyPointKind.DRONE -> Color(0xFF10B981)
                 else -> RadarColors.Amber
             }
             Row(
@@ -316,7 +339,7 @@ fun SkyPointScreen(
                     .clip(RoundedCornerShape(10.dp))
                     .background(gColor.copy(alpha = 0.14f))
                     .border(1.dp, gColor.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -400,8 +423,8 @@ fun SkyPointScreen(
                         )
                     } else {
                         Text(
-                            "Aponte o celular para o céu ou escolha um alvo acima",
-                            fontSize = 11.5.sp,
+                            "Aponte o celular para o céu — mostra astros, ISS, aviões e drones",
+                            fontSize = 11.sp,
                             color = RadarColors.Muted,
                         )
                     }
@@ -422,14 +445,14 @@ private fun SkyViewfinderCanvas(
 ) {
     val labelPaint = remember {
         android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 26f
+            textSize = 25f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setShadowLayer(4f, 0f, 0f, android.graphics.Color.BLACK)
         }
     }
     val subPaint = remember {
         android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 22f
+            textSize = 21f
             color = android.graphics.Color.argb(190, 148, 163, 184)
             setShadowLayer(3f, 0f, 0f, android.graphics.Color.BLACK)
         }
@@ -444,17 +467,14 @@ private fun SkyViewfinderCanvas(
         val lookAltR = Math.toRadians(lookAltDeg)
         val lookAzR = Math.toRadians(lookAzDeg)
 
-        // Tangent-plane camera basis vectors in ENU (East, North, Up)
         val fwdE = cos(lookAltR) * sin(lookAzR)
         val fwdN = cos(lookAltR) * cos(lookAzR)
         val fwdU = sin(lookAltR)
 
-        // Camera Right = normalize(fwd x Up) = (cos(az), -sin(az), 0)
         val rightE = cos(lookAzR)
         val rightN = -sin(lookAzR)
         val rightU = 0.0
 
-        // Camera Up = right x fwd
         val upE = -sin(lookAltR) * sin(lookAzR)
         val upN = -sin(lookAltR) * cos(lookAzR)
         val upU = cos(lookAltR)
@@ -467,7 +487,7 @@ private fun SkyViewfinderCanvas(
             val vz = sin(aR)
 
             val dotFwd = vx * fwdE + vy * fwdN + vz * fwdU
-            if (dotFwd <= 0.15) return null // behind camera
+            if (dotFwd <= 0.15) return null
             val dotRight = vx * rightE + vy * rightN + vz * rightU
             val dotUp = vx * upE + vy * upN + vz * upU
 
@@ -475,7 +495,7 @@ private fun SkyViewfinderCanvas(
             val angY = Math.toDegrees(atan2(dotUp, dotFwd))
             val sx = cx + (angX * pxPerDeg).toFloat()
             val sy = cy - (angY * pxPerDeg).toFloat()
-            if (sx < -120f || sx > size.width + 120f || sy < -120f || sy > size.height + 120f) return null
+            if (sx < -80f || sx > size.width + 80f || sy < -80f || sy > size.height + 80f) return null
             return Offset(sx, sy)
         }
 
@@ -504,7 +524,7 @@ private fun SkyViewfinderCanvas(
             }
         }
 
-        // Cardinal compass labels along the horizon
+        // Cardinal compass ticks
         val cardinals = listOf(
             0.0 to "N", 45.0 to "NE", 90.0 to "L", 135.0 to "SE",
             180.0 to "S", 225.0 to "SO", 270.0 to "O", 315.0 to "NO",
@@ -512,11 +532,11 @@ private fun SkyViewfinderCanvas(
         for ((cAz, cLabel) in cardinals) {
             val pt = project(cAz, 1.5) ?: continue
             labelPaint.color = if (cLabel == "N") android.graphics.Color.rgb(239, 68, 68) else android.graphics.Color.rgb(56, 189, 248)
-            labelPaint.textSize = 28f
+            labelPaint.textSize = 27f
             drawContext.canvas.nativeCanvas.drawText(cLabel, pt.x - 12f, pt.y, labelPaint)
         }
 
-        // 2) Draw constellation stick-figure lines
+        // 2) Constellation stick lines
         for (line in dome.constellationLines) {
             val p1 = project(line.az1, line.alt1) ?: continue
             val p2 = project(line.az2, line.alt2) ?: continue
@@ -529,61 +549,144 @@ private fun SkyViewfinderCanvas(
             )
         }
 
-        // 3) Draw stars, constellations, planets, Moon, satellites
+        // 3) Draw celestial bodies, satellites, airplanes, and drones with distinct shapes & colors
+        val offscreenDrones = mutableListOf<StarCatalog.SkyPointTarget>()
+
         for (t in dome.targets) {
-            if (t.altitudeDeg < -5.0 && t.id != activeTarget?.id) continue
-            val pt = project(t.azimuthDeg, t.altitudeDeg) ?: continue
+            if (t.altitudeDeg < -5.0 && t.id != activeTarget?.id && t.kind != StarCatalog.SkyPointKind.DRONE) continue
+            val pt = project(t.azimuthDeg, t.altitudeDeg)
+            val insideScreen = pt != null && pt.x in 18f..(size.width - 18f) && pt.y in 18f..(size.height - 18f)
+
+            if (!insideScreen) {
+                if (t.kind == StarCatalog.SkyPointKind.DRONE) {
+                    offscreenDrones.add(t)
+                }
+                continue
+            }
+
+            val p = pt!!
             val col = Color(t.colorHex)
             val isTarget = t.id == activeTarget?.id
 
             when (t.kind) {
                 StarCatalog.SkyPointKind.CONSTELLATION -> {
-                    subPaint.color = android.graphics.Color.argb(175, 192, 132, 252)
-                    drawContext.canvas.nativeCanvas.drawText(t.label.removePrefix("✦ "), pt.x - 24f, pt.y, subPaint)
+                    subPaint.color = android.graphics.Color.argb(170, 192, 132, 252)
+                    drawContext.canvas.nativeCanvas.drawText(t.label.removePrefix("✦ "), p.x - 24f, p.y, subPaint)
                 }
                 StarCatalog.SkyPointKind.STAR -> {
                     val radius = ((3.2 - (t.mag ?: 2.0)) * 2.1).toFloat().coerceIn(2.6f, 8.5f)
-                    drawCircle(col.copy(alpha = 0.25f), radius * 2.1f, pt)
-                    drawCircle(col, radius, pt)
+                    drawCircle(col.copy(alpha = 0.25f), radius * 2.1f, p)
+                    drawCircle(col, radius, p)
                     if ((t.mag ?: 3.0) <= 1.6 || isTarget) {
-                        subPaint.color = android.graphics.Color.argb(220, 226, 232, 240)
-                        drawContext.canvas.nativeCanvas.drawText(t.label.removePrefix("★ "), pt.x + radius + 6f, pt.y + 6f, subPaint)
+                        subPaint.color = android.graphics.Color.argb(215, 226, 232, 240)
+                        drawContext.canvas.nativeCanvas.drawText(t.label.removePrefix("★ "), p.x + radius + 6f, p.y + 6f, subPaint)
                     }
                 }
                 StarCatalog.SkyPointKind.MOON, StarCatalog.SkyPointKind.SUN -> {
-                    drawCircle(col.copy(alpha = 0.22f), 26f, pt)
-                    drawCircle(col, 13f, pt)
-                    labelPaint.color = android.graphics.Color.WHITE
-                    labelPaint.textSize = 26f
-                    drawContext.canvas.nativeCanvas.drawText(t.label, pt.x + 18f, pt.y + 8f, labelPaint)
-                }
-                StarCatalog.SkyPointKind.PLANET -> {
-                    drawCircle(col.copy(alpha = 0.26f), 19f, pt)
-                    drawCircle(col, 8.5f, pt)
+                    drawCircle(col.copy(alpha = 0.22f), 26f, p)
+                    drawCircle(col, 13f, p)
                     labelPaint.color = android.graphics.Color.WHITE
                     labelPaint.textSize = 25f
-                    drawContext.canvas.nativeCanvas.drawText(t.label, pt.x + 14f, pt.y + 7f, labelPaint)
+                    drawContext.canvas.nativeCanvas.drawText(t.label, p.x + 18f, p.y + 8f, labelPaint)
+                }
+                StarCatalog.SkyPointKind.PLANET -> {
+                    drawCircle(col.copy(alpha = 0.26f), 19f, p)
+                    drawCircle(col, 8.5f, p)
+                    labelPaint.color = android.graphics.Color.WHITE
+                    labelPaint.textSize = 24f
+                    drawContext.canvas.nativeCanvas.drawText(t.label, p.x + 14f, p.y + 7f, labelPaint)
                 }
                 StarCatalog.SkyPointKind.SATELLITE -> {
-                    drawCircle(col.copy(alpha = 0.26f), 17f, pt)
-                    drawCircle(col, 7f, pt)
-                    labelPaint.color = android.graphics.Color.rgb(34, 197, 94)
+                    // Cyan Diamond shape for satellites / ISS
+                    val r = 10f
+                    val dia = Path().apply {
+                        moveTo(p.x, p.y - r)
+                        lineTo(p.x + r, p.y)
+                        lineTo(p.x, p.y + r)
+                        lineTo(p.x - r, p.y)
+                        close()
+                    }
+                    drawCircle(col.copy(alpha = 0.22f), 20f, p)
+                    drawPath(dia, col)
+                    labelPaint.color = android.graphics.Color.rgb(56, 189, 248)
+                    labelPaint.textSize = 23f
+                    drawContext.canvas.nativeCanvas.drawText(t.label, p.x + 15f, p.y + 7f, labelPaint)
+                }
+                StarCatalog.SkyPointKind.AIRCRAFT -> {
+                    // Magenta jet delta triangle for ADS-B Airplanes
+                    val tri = Path().apply {
+                        moveTo(p.x, p.y - 12f)
+                        lineTo(p.x + 11f, p.y + 9f)
+                        lineTo(p.x, p.y + 4f)
+                        lineTo(p.x - 11f, p.y + 9f)
+                        close()
+                    }
+                    drawCircle(col.copy(alpha = 0.24f), 22f, p)
+                    drawPath(tri, col)
+                    labelPaint.color = android.graphics.Color.rgb(232, 121, 249)
+                    labelPaint.textSize = 23f
+                    val txt = if (t.compactTag.isNotBlank()) "✈ ${t.compactTag}" else t.label
+                    drawContext.canvas.nativeCanvas.drawText(txt, p.x + 16f, p.y + 7f, labelPaint)
+                }
+                StarCatalog.SkyPointKind.DRONE -> {
+                    // Emerald X-quadcopter icon for OpenDroneID Drones!
+                    drawCircle(col.copy(alpha = 0.28f), 26f, p)
+                    drawLine(Color.White, Offset(p.x - 10f, p.y - 10f), Offset(p.x + 10f, p.y + 10f), strokeWidth = 3f)
+                    drawLine(Color.White, Offset(p.x - 10f, p.y + 10f), Offset(p.x + 10f, p.y - 10f), strokeWidth = 3f)
+                    for ((ox, oy) in listOf(-10f to -10f, 10f to -10f, -10f to 10f, 10f to 10f)) {
+                        drawCircle(col, 5.5f, Offset(p.x + ox, p.y + oy), style = Stroke(width = 2.4f))
+                    }
+                    drawCircle(col, 5.5f, p)
+                    labelPaint.color = android.graphics.Color.rgb(52, 211, 153)
                     labelPaint.textSize = 24f
-                    drawContext.canvas.nativeCanvas.drawText(t.label, pt.x + 13f, pt.y + 7f, labelPaint)
+                    val txt = if (t.compactTag.isNotBlank()) "🛸 ${t.compactTag}" else t.label
+                    drawContext.canvas.nativeCanvas.drawText(txt, p.x + 18f, p.y + 7f, labelPaint)
                 }
             }
 
             if (isTarget) {
                 drawCircle(
                     color = RadarColors.Green,
-                    radius = 28f,
-                    center = pt,
-                    style = Stroke(width = 3f),
+                    radius = 29f,
+                    center = p,
+                    style = Stroke(width = 3.2f),
                 )
             }
         }
 
-        // 4) Center crosshair reticle
+        // 4) Edge-of-screen directional arrows for any detected Drones outside current FOV
+        for (drone in offscreenDrones) {
+            val dg = StarCatalog.computeGuidance(lookAzDeg, lookAltDeg, drone.azimuthDeg, drone.altitudeDeg)
+            val ang = dg.screenAngleRad
+            val padX = 36f
+            val padY = 44f
+            val dx = cos(ang).toFloat()
+            val dy = sin(ang).toFloat()
+            val tx = if (abs(dx) > 1e-4f) ((if (dx > 0) size.width - padX - cx else padX - cx) / dx) else Float.MAX_VALUE
+            val ty = if (abs(dy) > 1e-4f) ((if (dy > 0) size.height - padY - cy else padY - cy) / dy) else Float.MAX_VALUE
+            val tEdge = min(abs(tx), abs(ty))
+            val ex = (cx + dx * tEdge).coerceIn(padX, size.width - padX)
+            val ey = (cy + dy * tEdge).coerceIn(padY, size.height - padY)
+
+            val col = Color(drone.colorHex)
+            val tip = Offset(ex + dx * 16f, ey + dy * 16f)
+            val left = Offset(ex - dy * 11f - dx * 6f, ey + dx * 11f - dy * 6f)
+            val right = Offset(ex + dy * 11f - dx * 6f, ey - dx * 11f - dy * 6f)
+            val edgeArrow = Path().apply {
+                moveTo(tip.x, tip.y)
+                lineTo(left.x, left.y)
+                lineTo(right.x, right.y)
+                close()
+            }
+            drawPath(edgeArrow, col)
+            labelPaint.color = android.graphics.Color.rgb(52, 211, 153)
+            labelPaint.textSize = 21f
+            val shortTxt = drone.compactTag.ifBlank { drone.label }
+            val textX = if (ex > cx) ex - 160f else ex + 18f
+            drawContext.canvas.nativeCanvas.drawText("🛸 $shortTxt", textX.coerceIn(12f, size.width - 170f), ey + 7f, labelPaint)
+        }
+
+        // 5) Center crosshair reticle
         val reticleCol = if (guidance?.onTarget == true) RadarColors.Green else RadarColors.Cyan.copy(alpha = 0.8f)
         drawCircle(reticleCol, radius = 32f, center = Offset(cx, cy), style = Stroke(width = 2.2f))
         drawLine(reticleCol, Offset(cx - 46f, cy), Offset(cx - 18f, cy), strokeWidth = 2f)
@@ -591,8 +694,8 @@ private fun SkyViewfinderCanvas(
         drawLine(reticleCol, Offset(cx, cy - 46f), Offset(cx, cy - 18f), strokeWidth = 2f)
         drawLine(reticleCol, Offset(cx, cy + 18f), Offset(cx, cy + 46f), strokeWidth = 2f)
 
-        // 5) Directional guidance arrow orbiting the reticle toward the chosen target
-        if (guidance != null && activeTarget != null && activeTarget.altitudeDeg >= 0.0 && !guidance.onTarget) {
+        // 6) Orbiting reticle guidance arrow toward selected target
+        if (guidance != null && activeTarget != null && activeTarget.altitudeDeg >= -2.0 && !guidance.onTarget) {
             val ang = guidance.screenAngleRad
             val arrowR = 64f
             val tip = Offset(cx + (cos(ang) * (arrowR + 18f)).toFloat(), cy + (sin(ang) * (arrowR + 18f)).toFloat())
@@ -604,7 +707,7 @@ private fun SkyViewfinderCanvas(
                 lineTo(right.x, right.y)
                 close()
             }
-            drawPath(arrowPath, RadarColors.Amber)
+            drawPath(arrowPath, if (activeTarget.kind == StarCatalog.SkyPointKind.DRONE) Color(0xFF10B981) else RadarColors.Amber)
         }
     }
 }

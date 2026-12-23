@@ -3,12 +3,14 @@ package com.magnostico.radarrio
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.filled.DirectionsBus
 import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.NightsStay
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,6 +43,7 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.magnostico.radarrio.ui.components.MapCameraCommand
 import com.magnostico.radarrio.ui.screens.BusesTabScreen
+import com.magnostico.radarrio.ui.screens.DronesTabScreen
 import com.magnostico.radarrio.ui.screens.FlightsTabScreen
 import com.magnostico.radarrio.ui.screens.MapTabScreen
 import com.magnostico.radarrio.ui.screens.SettingsHistoryScreen
@@ -61,13 +65,20 @@ class MainActivity : ComponentActivity() {
         } else {
             Toast.makeText(this, "Permissão de localização negada.", Toast.LENGTH_SHORT).show()
         }
+        viewModel.onDronePermissionsUpdated()
+    }
+
+    private val dronePermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        viewModel.onDronePermissionsUpdated()
     }
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (!granted) {
-            Toast.makeText(this, "Permissão de notificação negada — alertas do Céu ficarão só na tela.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Permissão de notificação negada — alertas ficarão só na tela.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -83,6 +94,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestDronePermissions() {
+        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        dronePermLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun openWifiThrottleSettings() {
+        val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+        val ok = runCatching {
+            startActivity(devIntent)
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+            Toast.makeText(
+                this,
+                "Ative 'Opções do desenvolvedor' em Sobre o telefone para ajustar a limitação de Wi-Fi.",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -94,13 +134,24 @@ class MainActivity : ComponentActivity() {
         }
 
         val openSkyOnLaunch = intent?.getBooleanExtra(com.magnostico.radarrio.alerts.SkyAlertWorker.EXTRA_OPEN_SKY_TAB, false) == true
+        val openDronesOnLaunch = intent?.getBooleanExtra(com.magnostico.radarrio.alerts.DroneAlertNotifier.EXTRA_OPEN_DRONES_TAB, false) == true
 
         setContent {
             RadarRioTheme {
                 val snapshot by viewModel.snapshot.collectAsState()
                 val skySnapshot by viewModel.skySnapshot.collectAsState()
-                var currentTab by remember { mutableIntStateOf(if (openSkyOnLaunch) 3 else 0) }
+                val droneSnapshot by viewModel.droneSnapshot.collectAsState()
+                var currentTab by remember {
+                    mutableIntStateOf(
+                        when {
+                            openDronesOnLaunch -> 3
+                            openSkyOnLaunch -> 4
+                            else -> 0
+                        }
+                    )
+                }
                 var cameraCommand by remember { mutableStateOf<MapCameraCommand?>(null) }
+                var pendingSkyPointTargetId by remember { mutableStateOf<String?>(null) }
 
                 LaunchedEffect(snapshot.config.manterTelaLigada) {
                     if (snapshot.config.manterTelaLigada) {
@@ -113,7 +164,7 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     containerColor = RadarColors.Bg,
                     topBar = {
-                        if (currentTab == 3) {
+                        if (currentTab == 3 || currentTab == 4) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -155,7 +206,7 @@ class MainActivity : ComponentActivity() {
                                 selected = currentTab == 0,
                                 onClick = { currentTab = 0 },
                                 icon = { Icon(Icons.Default.Map, null) },
-                                label = { Text("Mapa", fontSize = 10.sp, maxLines = 1) },
+                                label = { Text("Mapa", fontSize = 9.5.sp, maxLines = 1) },
                             )
                             NavigationBarItem(
                                 selected = currentTab == 1,
@@ -164,21 +215,20 @@ class MainActivity : ComponentActivity() {
                                     BadgedBox(
                                         badge = {
                                             if (snapshot.buses.any { it.emAlerta }) {
-                                                Badge(containerColor = RadarColors.Red)
+                                                Badge(containerColor = RadarColors.Red) {
+                                                    Text("${snapshot.buses.size}", fontSize = 8.sp)
+                                                }
+                                            } else if (snapshot.buses.isNotEmpty()) {
+                                                Badge(containerColor = RadarColors.Border) {
+                                                    Text("${snapshot.buses.size}", fontSize = 8.sp)
+                                                }
                                             }
                                         },
                                     ) {
                                         Icon(Icons.Default.DirectionsBus, null)
                                     }
                                 },
-                                label = {
-                                    Text(
-                                        "Ônibus (${snapshot.buses.size})",
-                                        fontSize = 10.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
+                                label = { Text("Ônibus", fontSize = 9.5.sp, maxLines = 1) },
                             )
                             NavigationBarItem(
                                 selected = currentTab == 2,
@@ -187,25 +237,45 @@ class MainActivity : ComponentActivity() {
                                     BadgedBox(
                                         badge = {
                                             if (snapshot.flights.any { it.emAlerta }) {
-                                                Badge(containerColor = RadarColors.Magenta)
+                                                Badge(containerColor = RadarColors.Magenta) {
+                                                    Text("${snapshot.flights.size}", fontSize = 8.sp)
+                                                }
+                                            } else if (snapshot.flights.isNotEmpty()) {
+                                                Badge(containerColor = RadarColors.Border) {
+                                                    Text("${snapshot.flights.size}", fontSize = 8.sp)
+                                                }
                                             }
                                         },
                                     ) {
                                         Icon(Icons.Default.Flight, null)
                                     }
                                 },
-                                label = {
-                                    Text(
-                                        "Aviões (${snapshot.flights.size})",
-                                        fontSize = 10.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
+                                label = { Text("Aviões", fontSize = 9.5.sp, maxLines = 1) },
                             )
                             NavigationBarItem(
                                 selected = currentTab == 3,
                                 onClick = { currentTab = 3 },
+                                icon = {
+                                    BadgedBox(
+                                        badge = {
+                                            val activeDrones = droneSnapshot.drones.count { !it.signalLost }
+                                            if (activeDrones > 0) {
+                                                Badge(
+                                                    containerColor = if (droneSnapshot.drones.any { it.inAlertRadius }) Color(0xFF10B981) else RadarColors.Cyan,
+                                                ) {
+                                                    Text("$activeDrones", fontSize = 8.sp)
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.Sensors, null)
+                                    }
+                                },
+                                label = { Text("Drones", fontSize = 9.5.sp, maxLines = 1) },
+                            )
+                            NavigationBarItem(
+                                selected = currentTab == 4,
+                                onClick = { currentTab = 4 },
                                 icon = {
                                     BadgedBox(
                                         badge = {
@@ -220,13 +290,13 @@ class MainActivity : ComponentActivity() {
                                         Icon(Icons.Default.NightsStay, null)
                                     }
                                 },
-                                label = { Text("Céu", fontSize = 10.sp, maxLines = 1) },
+                                label = { Text("Céu", fontSize = 9.5.sp, maxLines = 1) },
                             )
                             NavigationBarItem(
-                                selected = currentTab == 4,
-                                onClick = { currentTab = 4 },
+                                selected = currentTab == 5,
+                                onClick = { currentTab = 5 },
                                 icon = { Icon(Icons.Default.Tune, null) },
-                                label = { Text("Ajustes", fontSize = 10.sp, maxLines = 1) },
+                                label = { Text("Ajustes", fontSize = 9.5.sp, maxLines = 1) },
                             )
                         }
                     },
@@ -239,6 +309,7 @@ class MainActivity : ComponentActivity() {
                         // Keep the single MapView alive across tab switches (zero leaks, zero SQLite stalls, instant switching!)
                         MapTabScreen(
                             snapshot = snapshot,
+                            droneSnapshot = droneSnapshot,
                             isVisible = currentTab == 0,
                             cameraCommand = cameraCommand,
                             onIssueCamera = { cameraCommand = it },
@@ -256,6 +327,10 @@ class MainActivity : ComponentActivity() {
                                 viewModel.updateConfig { it.copy(mapStyle = style) }
                             },
                             onForceRefresh = { viewModel.forceRefresh() },
+                            onPointDroneInSky = { drone ->
+                                pendingSkyPointTargetId = "drone_${drone.id}"
+                                currentTab = 4
+                            },
                         )
 
                         if (currentTab != 0) {
@@ -285,9 +360,48 @@ class MainActivity : ComponentActivity() {
                                             currentTab = 0
                                         },
                                     )
-                                    3 -> SkyTabScreen(
+                                    3 -> DronesTabScreen(
+                                        snapshot = droneSnapshot,
+                                        observerLabel = snapshot.config.homeLabel,
+                                        onRequestPermissions = { requestDronePermissions() },
+                                        onOpenWifiThrottleSettings = { openWifiThrottleSettings() },
+                                        onRequestGpsLocation = {
+                                            pendingCameraCallback = null
+                                            requestGpsHome()
+                                        },
+                                        onPickLocationOnMap = {
+                                            currentTab = 0
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "Toque em 📌 Mover e depois no local desejado no mapa.",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        },
+                                        onUpdateConfig = { transform ->
+                                            val next = transform(droneSnapshot.config)
+                                            if (next.alertsEnabled && !droneSnapshot.config.alertsEnabled) {
+                                                ensureNotificationPermissionIfNeeded()
+                                            }
+                                            viewModel.updateDroneConfig(transform)
+                                        },
+                                        onFocusDroneOnMap = { drone ->
+                                            if (drone.lat != null && drone.lon != null) {
+                                                cameraCommand = MapCameraCommand.CenterZoom(drone.lat, drone.lon, 16.5)
+                                                currentTab = 0
+                                            }
+                                        },
+                                        onPointDroneInSky = { drone ->
+                                            pendingSkyPointTargetId = "drone_${drone.id}"
+                                            currentTab = 4
+                                        },
+                                    )
+                                    4 -> SkyTabScreen(
                                         snapshot = skySnapshot,
                                         trackedSatellites = viewModel.getTrackedSatellites(),
+                                        flights = snapshot.flights,
+                                        drones = if (droneSnapshot.config.showInSkyView) droneSnapshot.drones else emptyList(),
+                                        externalPointTargetId = pendingSkyPointTargetId,
+                                        onExternalTargetConsumed = { pendingSkyPointTargetId = null },
                                         onSelectInstrument = { inst ->
                                             viewModel.updateSkyConfig { it.copy(instrument = inst) }
                                         },
@@ -316,7 +430,7 @@ class MainActivity : ComponentActivity() {
                                             viewModel.updateSkyConfig(transform)
                                         },
                                     )
-                                    4 -> SettingsHistoryScreen(
+                                    5 -> SettingsHistoryScreen(
                                         snapshot = snapshot,
                                         onUpdateConfig = { viewModel.updateConfig(it) },
                                         onRequestGpsHome = {
@@ -389,6 +503,9 @@ class MainActivity : ComponentActivity() {
                 homeLon = loc.longitude,
                 homeLabel = "GPS do celular (${"%.4f".format(loc.latitude)}, ${"%.4f".format(loc.longitude)})",
             )
+        }
+        if (loc.hasAltitude()) {
+            viewModel.onUserAltitudeUpdated(loc.altitude)
         }
         pendingCameraCallback?.invoke(MapCameraCommand.CenterZoom(loc.latitude, loc.longitude, 16.0))
         pendingCameraCallback = null

@@ -1,11 +1,14 @@
 package com.magnostico.radarrio.engine.sky
 
+import com.magnostico.radarrio.data.DroneDetection
+import com.magnostico.radarrio.data.FlightItem
 import com.magnostico.radarrio.engine.GeoMath
 import kotlin.math.*
 
 /**
  * Curated embedded catalog of bright navigation stars and classic constellations
- * covering both Southern and Northern hemispheres for the real-time "Aponte o Celular" sky finder.
+ * covering both Southern and Northern hemispheres for the real-time "Aponte o Celular" sky finder,
+ * unified with Moon, Planets, Satellites/ISS, ADS-B Airplanes, and Remote ID Drones.
  */
 object StarCatalog {
 
@@ -26,7 +29,7 @@ object StarCatalog {
     )
 
     enum class SkyPointKind {
-        MOON, PLANET, SATELLITE, STAR, CONSTELLATION, SUN,
+        MOON, PLANET, SATELLITE, AIRCRAFT, DRONE, STAR, CONSTELLATION, SUN,
     }
 
     data class SkyPointTarget(
@@ -38,6 +41,7 @@ object StarCatalog {
         val altitudeDeg: Double,
         val mag: Double?,
         val colorHex: Long,
+        val compactTag: String = "",
     )
 
     data class SkyConstellationLine(
@@ -203,6 +207,8 @@ object StarCatalog {
         latDeg: Double,
         lonDeg: Double,
         satellites: List<Sgp4Propagator.TleRecord> = emptyList(),
+        flights: List<FlightItem> = emptyList(),
+        drones: List<DroneDetection> = emptyList(),
     ): SkyDomeState {
         val jd = SkyEphemeris.epochMsToJd(epochMs)
         val targets = mutableListOf<SkyPointTarget>()
@@ -264,7 +270,7 @@ object StarCatalog {
             )
         }
 
-        // 4) Live satellites (any tracked sat currently above -5 deg or priority ISS/Tiangong/Hubble)
+        // 4) Live satellites (Cyan/Sky-Blue diamond — distinct from Emerald Drones & Magenta Airplanes)
         for (sat in satellites) {
             val pos = Sgp4Propagator.observeAt(sat, epochMs, latDeg, lonDeg) ?: continue
             val isPriority = sat.category in setOf("ISS", "TIANGONG", "HUBBLE")
@@ -273,16 +279,65 @@ object StarCatalog {
                     SkyPointTarget(
                         id = "sat_${sat.noradId}",
                         label = "🛰 ${sat.displayName}",
-                        subtitle = if (pos.sunlit) "Iluminado pelo Sol • ${pos.altitudeKm.roundToInt()} km alt"
-                        else "Na sombra da Terra • ${pos.altitudeKm.roundToInt()} km alt",
+                        subtitle = if (pos.sunlit) "Satélite iluminado • ${pos.altitudeKm.roundToInt()} km alt"
+                        else "Satélite na sombra • ${pos.altitudeKm.roundToInt()} km alt",
                         kind = SkyPointKind.SATELLITE,
                         azimuthDeg = pos.azimuthDeg,
                         altitudeDeg = pos.elevationDeg,
                         mag = pos.estimatedMag,
-                        colorHex = if (pos.sunlit) 0xFF22C55EL else 0xFF94A3B8L,
+                        colorHex = if (pos.sunlit) 0xFF38BDF8L else 0xFF94A3B8L,
+                        compactTag = sat.name.take(10),
                     )
                 )
             }
+        }
+
+        // 4.5) Live ADS-B Airplanes (Magenta jet silhouette — up to 15 closest above horizon within 60 km)
+        flights
+            .filter { it.distM <= 60_000.0 && it.elevDeg >= 1 }
+            .sortedBy { it.distM }
+            .take(15)
+            .forEach { fl ->
+                val az = GeoMath.calcBearing(latDeg, lonDeg, fl.lat, fl.lon)
+                val distStr = GeoMath.formatDist(fl.distM)
+                val altStr = if (fl.altM >= 1000) "${"%.1f".format(fl.altM / 1000.0)} km" else "${fl.altM} m"
+                targets.add(
+                    SkyPointTarget(
+                        id = "flight_${fl.icao24}",
+                        label = "✈ ${fl.callsign}",
+                        subtitle = "Avião • $distStr • alt $altStr • ${fl.modelo.ifBlank { fl.airline }}",
+                        kind = SkyPointKind.AIRCRAFT,
+                        azimuthDeg = az,
+                        altitudeDeg = fl.elevDeg.toDouble(),
+                        mag = null,
+                        colorHex = if (fl.emAlerta) 0xFFEF4444L else 0xFFE879F9L,
+                        compactTag = "${fl.callsign} · $distStr · $altStr",
+                    )
+                )
+            }
+
+        // 4.6) Live OpenDroneID Drones (Emerald quadcopter icon — distinct from Airplanes & Satellites!)
+        drones.forEach { drone ->
+            val dLat = drone.lat ?: return@forEach
+            val dLon = drone.lon ?: return@forEach
+            val az = drone.bearingDeg ?: GeoMath.calcBearing(latDeg, lonDeg, dLat, dLon)
+            val altDeg = drone.elevDeg?.toDouble() ?: 5.0
+            val distStr = drone.distM?.let { GeoMath.formatDist(it) } ?: "--"
+            val altStr = drone.displayAltitudeM?.let { "alt ${it} m" } ?: "alt --"
+            val spdStr = drone.speedMs?.let { " · ${"%.0f".format(it)} m/s" } ?: ""
+            targets.add(
+                SkyPointTarget(
+                    id = "drone_${drone.id}",
+                    label = "🛸 ${drone.displayLabel}",
+                    subtitle = "Drone • $distStr • $altStr$spdStr" + if (drone.signalLost) " (sinal perdido)" else "",
+                    kind = SkyPointKind.DRONE,
+                    azimuthDeg = az,
+                    altitudeDeg = altDeg,
+                    mag = null,
+                    colorHex = if (drone.signalLost) 0xFF94A3B8L else 0xFF10B981L,
+                    compactTag = "Drone · $distStr · $altStr",
+                )
+            )
         }
 
         // 5) Bright stars

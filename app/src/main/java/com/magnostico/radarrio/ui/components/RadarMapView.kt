@@ -104,10 +104,12 @@ private class RadarCanvasOverlay(
     private val density: Float,
     var onBusTapped: (BusVehicle) -> Unit,
     var onFlightTapped: (FlightItem) -> Unit,
+    var onDroneTapped: (DroneDetection) -> Unit,
     var onHomePicked: (Double, Double) -> Unit,
 ) : Overlay() {
 
     var snapshot: RadarSnapshot = RadarSnapshot()
+    var droneSnapshot: DroneSnapshot = DroneSnapshot()
     var pinUnlocked: Boolean = false
 
     private val busVisuals = HashMap<String, VisualTrackState>()
@@ -117,6 +119,20 @@ private class RadarCanvasOverlay(
 
     private val busHitAreas = mutableListOf<Pair<RectF, BusVehicle>>()
     private val flightHitAreas = mutableListOf<Pair<RectF, FlightItem>>()
+    private val droneHitAreas = mutableListOf<Pair<RectF, DroneDetection>>()
+
+    private val droneRingStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(140, 16, 185, 129)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * density
+        pathEffect = DashPathEffect(floatArrayOf(6f * density, 5f * density), 0f)
+    }
+    private val pilotLinkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(190, 251, 191, 36)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f * density
+        pathEffect = DashPathEffect(floatArrayOf(5f * density, 4f * density), 0f)
+    }
 
     private val trackDir0Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(150, 234, 88, 12)
@@ -322,7 +338,7 @@ private class RadarCanvasOverlay(
             st.curBearing = (st.curBearing + shortestAngleDelta(st.curBearing, st.targetBearing) * flBrgAlpha + 360.0) % 360.0
         }
 
-        return busVisuals.isNotEmpty() || flightVisuals.isNotEmpty()
+        return busVisuals.isNotEmpty() || flightVisuals.isNotEmpty() || droneSnapshot.drones.isNotEmpty()
     }
 
     override fun draw(canvas: Canvas, mapView: MapView, shadow: Boolean) {
@@ -338,6 +354,7 @@ private class RadarCanvasOverlay(
 
         busHitAreas.clear()
         flightHitAreas.clear()
+        droneHitAreas.clear()
 
         // 1) Draw Corridor Lanes (Av. Dom Helder Camara) only when bus mode is active
         if (showBus && snap.corridor.loaded) {
@@ -379,6 +396,12 @@ private class RadarCanvasOverlay(
             if (rUrg in 3f..3500f) {
                 canvas.drawCircle(hx, hy, rUrg, urgentRingFill)
                 canvas.drawCircle(hx, hy, rUrg, urgentRingStroke)
+            }
+        }
+        if (droneSnapshot.config.showOnMap && droneSnapshot.drones.isNotEmpty()) {
+            val rDrone = droneSnapshot.config.alertRadiusM * pxPerMeter
+            if (rDrone in 6f..3500f) {
+                canvas.drawCircle(hx, hy, rDrone, droneRingStroke)
             }
         }
 
@@ -511,6 +534,139 @@ private class RadarCanvasOverlay(
                 flightHitAreas.add(RectF(px - 30f * density, py - 24f * density, px + 30f * density, py + 30f * density) to fl)
             }
         }
+
+        // 6) Drones (OpenDroneID Remote ID: Rotating Quadcopter Icon + Label + Trail + Linked Pilot Marker)
+        if (droneSnapshot.config.showOnMap && droneSnapshot.drones.isNotEmpty()) {
+            droneSnapshot.drones.forEach { drone ->
+                val dLat = drone.lat ?: return@forEach
+                val dLon = drone.lon ?: return@forEach
+
+                proj.toPixels(GeoPoint(dLat, dLon), reusePt)
+                val dx = reusePt.x.toFloat()
+                val dy = reusePt.y.toFloat()
+
+                val droneCol = when {
+                    drone.signalLost -> Color.rgb(148, 163, 184)
+                    drone.inAlertRadius -> Color.rgb(16, 185, 129)
+                    else -> Color.rgb(20, 184, 166)
+                }
+
+                // Draw recent trajectory trail
+                if (drone.trail.isNotEmpty()) {
+                    trailPaint.color = Color.argb(165, Color.red(droneCol), Color.green(droneCol), Color.blue(droneCol))
+                    drawPolylineWithTail(canvas, proj, drone.trail, dx, dy, trailPaint)
+                }
+
+                // Draw pilot / takeoff marker + dashed link line to drone when transmitted
+                if (drone.pilotLat != null && drone.pilotLon != null) {
+                    proj.toPixels(GeoPoint(drone.pilotLat, drone.pilotLon), reusePt2)
+                    val px = reusePt2.x.toFloat()
+                    val py = reusePt2.y.toFloat()
+                    canvas.drawLine(px, py, dx, dy, pilotLinkPaint)
+                    drawPilotMarker(canvas, px, py, drone.pilotLocationTypeLabel)
+                }
+
+                if (dx < -120 || dx > canvas.width + 120 || dy < -120 || dy > canvas.height + 120) return@forEach
+
+                if (drone.inAlertRadius && !drone.signalLost) {
+                    val pulseR = (17f + 13f * animPhase) * density
+                    val pulseAlpha = ((1f - animPhase) * 145f).toInt().coerceIn(0, 255)
+                    fillPaint.color = Color.argb(pulseAlpha, 16, 185, 129)
+                    canvas.drawCircle(dx, dy, pulseR, fillPaint)
+                }
+
+                drawDroneVector(canvas, dx, dy, (drone.trackDeg ?: 0.0).toFloat(), droneCol)
+
+                val distPart = drone.distM?.let { GeoMath.formatDist(it) } ?: "--"
+                val altPart = drone.displayAltitudeM?.let { "alt ${it} m" } ?: "alt --"
+                val spdPart = drone.speedMs?.let { "${"%.0f".format(it)} m/s" } ?: "--"
+                val pillText = if (drone.signalLost) {
+                    "Drone (sinal perdido) · $distPart"
+                } else {
+                    "Drone · $distPart · $altPart · $spdPart"
+                }
+                val tagBg = when {
+                    drone.signalLost -> Color.argb(225, 51, 65, 85)
+                    drone.inAlertRadius -> Color.rgb(6, 95, 70)
+                    else -> Color.argb(232, 10, 36, 32)
+                }
+                val tagBorder = if (drone.signalLost) Color.rgb(148, 163, 184) else Color.rgb(52, 211, 153)
+                drawPill(canvas, dx, dy + 22f * density, pillText, tagBg, tagBorder, Color.WHITE, 9.2f)
+
+                droneHitAreas.add(RectF(dx - 34f * density, dy - 26f * density, dx + 34f * density, dy + 34f * density) to drone)
+            }
+        }
+    }
+
+    /**
+     * Draws a crisp, rotating vector quadcopter drone icon with 4 rotor rings, X-frame arms,
+     * fuselage body, and bright forward nose chevron indicating flight heading.
+     */
+    private fun drawDroneVector(canvas: Canvas, x: Float, y: Float, headingDeg: Float, color: Int) {
+        val d = density
+        canvas.save()
+        canvas.translate(x, y)
+        canvas.rotate(headingDeg)
+
+        // Contrast shadow halo
+        fillPaint.color = Color.argb(120, 2, 6, 23)
+        canvas.drawCircle(0f, 0f, 15.5f * d, fillPaint)
+
+        // X-frame arms
+        strokePaint.color = Color.WHITE
+        strokePaint.strokeWidth = 2.4f * d
+        canvas.drawLine(-8.5f * d, -8.5f * d, 8.5f * d, 8.5f * d, strokePaint)
+        canvas.drawLine(-8.5f * d, 8.5f * d, 8.5f * d, -8.5f * d, strokePaint)
+
+        // 4 spinning rotor discs
+        val rotorOffsets = arrayOf(-8.5f to -8.5f, 8.5f to -8.5f, -8.5f to 8.5f, 8.5f to 8.5f)
+        for ((rx, ry) in rotorOffsets) {
+            fillPaint.color = Color.argb(95, Color.red(color), Color.green(color), Color.blue(color))
+            canvas.drawCircle(rx * d, ry * d, 4.8f * d, fillPaint)
+            strokePaint.color = color
+            strokePaint.strokeWidth = 1.6f * d
+            canvas.drawCircle(rx * d, ry * d, 4.8f * d, strokePaint)
+        }
+
+        // Center body pod
+        fillPaint.color = color
+        reuseRect.set(-4.2f * d, -5.8f * d, 4.2f * d, 5.2f * d)
+        canvas.drawRoundRect(reuseRect, 2.2f * d, 2.2f * d, fillPaint)
+        strokePaint.color = Color.rgb(15, 23, 42)
+        strokePaint.strokeWidth = 1.3f * d
+        canvas.drawRoundRect(reuseRect, 2.2f * d, 2.2f * d, strokePaint)
+
+        // Forward heading nose arrow
+        reusePath.reset()
+        reusePath.moveTo(0f, -11.5f * d)
+        reusePath.lineTo(3.6f * d, -5.8f * d)
+        reusePath.lineTo(-3.6f * d, -5.8f * d)
+        reusePath.close()
+        fillPaint.color = Color.rgb(253, 224, 71)
+        canvas.drawPath(reusePath, fillPaint)
+
+        canvas.restore()
+    }
+
+    /**
+     * Draws a distinct diamond marker for the transmitted Pilot / Takeoff position.
+     */
+    private fun drawPilotMarker(canvas: Canvas, x: Float, y: Float, label: String) {
+        val d = density
+        val r = 7.5f * d
+        reusePath.reset()
+        reusePath.moveTo(x, y - r)
+        reusePath.lineTo(x + r, y)
+        reusePath.lineTo(x, y + r)
+        reusePath.lineTo(x - r, y)
+        reusePath.close()
+        fillPaint.color = Color.rgb(245, 158, 11)
+        canvas.drawPath(reusePath, fillPaint)
+        strokePaint.color = Color.WHITE
+        strokePaint.strokeWidth = 1.6f * d
+        canvas.drawPath(reusePath, strokePaint)
+        val tag = if (label.contains("Decolagem", ignoreCase = true)) "DECOLAGEM" else "PILOTO"
+        drawPill(canvas, x, y - 15f * d, tag, Color.argb(225, 120, 53, 15), Color.rgb(251, 191, 36), Color.rgb(254, 243, 199), 8.2f)
     }
 
     /**
@@ -687,6 +843,10 @@ private class RadarCanvasOverlay(
             onHomePicked(gp.latitude, gp.longitude)
             return true
         }
+        droneHitAreas.asReversed().firstOrNull { it.first.contains(x, y) }?.let {
+            onDroneTapped(it.second)
+            return true
+        }
         flightHitAreas.asReversed().firstOrNull { it.first.contains(x, y) }?.let {
             onFlightTapped(it.second)
             return true
@@ -702,16 +862,19 @@ private class RadarCanvasOverlay(
 @Composable
 fun RadarMapView(
     snapshot: RadarSnapshot,
+    droneSnapshot: DroneSnapshot = DroneSnapshot(),
     isVisible: Boolean,
     pinUnlocked: Boolean,
     cameraCommand: MapCameraCommand?,
     onBusSelected: (BusVehicle) -> Unit,
     onFlightSelected: (FlightItem) -> Unit,
+    onDroneSelected: (DroneDetection) -> Unit = {},
     onHomePicked: (Double, Double) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val latestOnBus by rememberUpdatedState(onBusSelected)
     val latestOnFlight by rememberUpdatedState(onFlightSelected)
+    val latestOnDrone by rememberUpdatedState(onDroneSelected)
     val latestOnHome by rememberUpdatedState(onHomePicked)
     val latestIsVisible by rememberUpdatedState(isVisible)
 
@@ -743,9 +906,11 @@ fun RadarMapView(
                 density = density,
                 onBusTapped = { latestOnBus(it) },
                 onFlightTapped = { latestOnFlight(it) },
+                onDroneTapped = { latestOnDrone(it) },
                 onHomePicked = { la, lo -> latestOnHome(la, lo) },
             ).apply {
                 syncTargets(snapshot)
+                this.droneSnapshot = droneSnapshot
             }.also { overlayRef = it }
 
             MapView(ctx).apply {
@@ -778,9 +943,11 @@ fun RadarMapView(
 
             overlayRef?.let { ov ->
                 ov.syncTargets(snapshot)
+                ov.droneSnapshot = droneSnapshot
                 ov.pinUnlocked = pinUnlocked
                 ov.onBusTapped = { latestOnBus(it) }
                 ov.onFlightTapped = { latestOnFlight(it) }
+                ov.onDroneTapped = { latestOnDrone(it) }
                 ov.onHomePicked = { la, lo -> latestOnHome(la, lo) }
             }
 

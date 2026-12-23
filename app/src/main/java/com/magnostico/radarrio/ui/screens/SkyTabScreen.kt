@@ -42,6 +42,10 @@ private val SKY_HM = DateTimeFormatter.ofPattern("HH:mm")
 fun SkyTabScreen(
     snapshot: SkySnapshot,
     trackedSatellites: List<com.magnostico.radarrio.engine.sky.Sgp4Propagator.TleRecord>,
+    flights: List<FlightItem> = emptyList(),
+    drones: List<DroneDetection> = emptyList(),
+    externalPointTargetId: String? = null,
+    onExternalTargetConsumed: () -> Unit = {},
     onSelectInstrument: (SkyInstrument) -> Unit,
     onToggleWatchEvent: (SkyEventItem) -> Unit,
     onRequestGpsLocation: () -> Unit,
@@ -53,6 +57,14 @@ fun SkyTabScreen(
     var selectedEvent by remember { mutableStateOf<SkyEventItem?>(null) }
     var pointTargetId by remember { mutableStateOf<String?>(null) }
     var showAlertsSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(externalPointTargetId) {
+        if (externalPointTargetId != null) {
+            pointTargetId = externalPointTargetId
+            subTab = 2
+            onExternalTargetConsumed()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -195,6 +207,8 @@ fun SkyTabScreen(
             2 -> SkyPointScreen(
                 snapshot = snapshot,
                 trackedSatellites = trackedSatellites,
+                flights = flights,
+                drones = drones,
                 initialTargetId = pointTargetId,
             )
         }

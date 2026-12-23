@@ -316,6 +316,28 @@ class ConfigStore(context: Context) {
             .apply()
     }
 
+    // ─── Drone (OpenDroneID Remote ID) Config ──────────────────────────────
+
+    fun loadDroneConfig(): DroneConfig = DroneConfig(
+        scanningEnabled = prefs.getBoolean("drone_scanning_enabled", true),
+        alertsEnabled = prefs.getBoolean("drone_alerts_enabled", true),
+        alertRadiusM = prefs.getInt("drone_alert_radius_m", 500).coerceIn(100, 1500),
+        silentAlerts = prefs.getBoolean("drone_silent_alerts", false),
+        showOnMap = prefs.getBoolean("drone_show_on_map", true),
+        showInSkyView = prefs.getBoolean("drone_show_in_sky", true),
+    )
+
+    fun saveDroneConfig(cfg: DroneConfig) {
+        prefs.edit()
+            .putBoolean("drone_scanning_enabled", cfg.scanningEnabled)
+            .putBoolean("drone_alerts_enabled", cfg.alertsEnabled)
+            .putInt("drone_alert_radius_m", cfg.alertRadiusM)
+            .putBoolean("drone_silent_alerts", cfg.silentAlerts)
+            .putBoolean("drone_show_on_map", cfg.showOnMap)
+            .putBoolean("drone_show_in_sky", cfg.showInSkyView)
+            .apply()
+    }
+
     fun saveSkyWeatherRaw(lat: Double, lon: Double, fetchedAtMs: Long, rawJson: String) {
         try {
             val wrapper = JSONObject().apply {

@@ -30,6 +30,7 @@ import com.magnostico.radarrio.ui.theme.RadarColors
 @Composable
 fun MapTabScreen(
     snapshot: RadarSnapshot,
+    droneSnapshot: DroneSnapshot = DroneSnapshot(),
     isVisible: Boolean,
     cameraCommand: MapCameraCommand?,
     onIssueCamera: (MapCameraCommand) -> Unit,
@@ -37,10 +38,12 @@ fun MapTabScreen(
     onSetHomeCoords: (Double, Double, String) -> Unit,
     onChangeMapStyle: (MapTileStyle) -> Unit,
     onForceRefresh: () -> Unit,
+    onPointDroneInSky: (DroneDetection) -> Unit = {},
 ) {
     var pinUnlocked by remember { mutableStateOf(false) }
     var selectedBus by remember { mutableStateOf<BusVehicle?>(null) }
     var selectedFlight by remember { mutableStateOf<FlightItem?>(null) }
+    var selectedDrone by remember { mutableStateOf<DroneDetection?>(null) }
     var showLayerMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(isVisible) {
@@ -53,6 +56,7 @@ fun MapTabScreen(
     // Keep selected sheet items updated live at 1 Hz
     val liveBus = if (isVisible) selectedBus?.let { sel -> snapshot.buses.firstOrNull { it.id == sel.id } ?: sel } else null
     val liveFlight = if (isVisible) selectedFlight?.let { sel -> snapshot.flights.firstOrNull { it.icao24 == sel.icao24 } ?: sel } else null
+    val liveDrone = if (isVisible) selectedDrone?.let { sel -> droneSnapshot.drones.firstOrNull { it.id == sel.id } ?: sel } else null
 
     val mode = snapshot.config.modoOled
     val showBus = mode != OledMode.SO_AVIOES
@@ -162,11 +166,13 @@ fun MapTabScreen(
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             RadarMapView(
                 snapshot = snapshot,
+                droneSnapshot = droneSnapshot,
                 isVisible = isVisible,
                 pinUnlocked = pinUnlocked,
                 cameraCommand = cameraCommand,
                 onBusSelected = { selectedBus = it },
                 onFlightSelected = { selectedFlight = it },
+                onDroneSelected = { selectedDrone = it },
                 onHomePicked = { lat, lon ->
                     pinUnlocked = false
                     onSetHomeCoords(lat, lon, "Ponto personalizado (${"%.4f".format(lat)}, ${"%.4f".format(lon)})")
@@ -227,6 +233,9 @@ fun MapTabScreen(
                 if (showAir) {
                     LegendRow(RadarColors.Magenta, "Avião ADS-B (≤180 km)")
                     LegendRow(RadarColors.Purple, "Raio ${"%.1f".format(snapshot.config.alertaAviaoM / 1000.0)} km")
+                }
+                if (droneSnapshot.config.showOnMap && droneSnapshot.drones.isNotEmpty()) {
+                    LegendRow(Color(0xFF10B981), "Drone Remote ID (${droneSnapshot.drones.size})")
                 }
             }
 
@@ -297,6 +306,18 @@ fun MapTabScreen(
         ) {
             FlightDetailSheet(flight = liveFlight)
         }
+    }
+
+    // Drone Details Bottom Sheet
+    if (liveDrone != null) {
+        DroneDetailSheet(
+            drone = liveDrone,
+            onDismiss = { selectedDrone = null },
+            onPointSky = {
+                selectedDrone = null
+                onPointDroneInSky(liveDrone)
+            },
+        )
     }
 }
 
